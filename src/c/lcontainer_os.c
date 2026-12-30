@@ -32,8 +32,12 @@
 #include <time.h>
 
 #if defined(_WIN32)
+#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -82,7 +86,9 @@ static void close_sock(SOCKET s) { if (s >= 0) close(s); }
 
 static const LubeAPI *lube;
 static LubeType *jnull_type;
+#if defined(__APPLE__)
 static LubeLock *ev_lock;
+#endif
 
 /* =========================================================================
  * 1. Dynamic String / Byte Buffer & Time Helpers
@@ -1551,6 +1557,7 @@ static LubeValue fn_vm_serial_write(LubeVM *vm, int argc, const LubeValue *argv)
 /* =========================================================================
  * 7. Native macOS AppKit / WebKit Window, Menus, Dialogs & Snapshot
  * ========================================================================= */
+#if defined(__APPLE__)
 typedef struct {
     char *kind;
     char *data;
@@ -1572,7 +1579,6 @@ static void push_native_ev(const char *kind, const char *data, int win_id) {
     lube->lock_release(ev_lock);
 }
 
-#if defined(__APPLE__)
 typedef struct { double x, y; } CPoint;
 typedef struct { double w, h; } CSize;
 typedef struct { CPoint origin; CSize size; } CRect;
@@ -2029,20 +2035,21 @@ static LubeValue fn_window_open(LubeVM *vm, int argc, const LubeValue *argv) {
         char cmd[1024];
 #ifdef _WIN32
         snprintf(cmd, sizeof(cmd), "start \"\" msedge --app=\"%s\" 2>NUL || start \"\" \"%s\"", url, url);
+        { int sys_rc = system(cmd); (void)sys_rc; }
 #else
         if (getenv("DISPLAY") || getenv("WAYLAND_DISPLAY")) {
             snprintf(cmd, sizeof(cmd), "(chromium --app=\"%s\" || google-chrome --app=\"%s\" || xdg-open \"%s\") >/dev/null 2>&1 &", url, url, url);
-            (void)system(cmd);
+            int sys_rc = system(cmd);
+            (void)sys_rc;
         }
-        cmd[0] = '\0';
 #endif
-        if (cmd[0]) (void)system(cmd);
     }
     return lube->number_value(1.0);
 #endif
 }
 
 static LubeValue fn_window_pump(LubeVM *vm, int argc, const LubeValue *argv) {
+    LubeValue list = lube->new_list(vm);
 #if defined(__APPLE__)
     double timeout_ms = (argc >= 1 && lube->kind(argv[0]) == LUBE_NUMBER) ? lube->number(argv[0]) : 0.0;
     if (g_cocoa_ready > 0) {
@@ -2058,15 +2065,13 @@ static LubeValue fn_window_pump(LubeVM *vm, int argc, const LubeValue *argv) {
         send_void(g_app, "updateWindows");
         ar_pop(pool);
     }
-#else
-    (void)argc; (void)argv;
-#endif
-    LubeValue list = lube->new_list(vm);
     lube->lock_acquire(ev_lock);
     for (int i = 0; i < ev_count; i++) {
         LubeValue o = lube->new_object(vm);
-        lube->object_set(vm, o, "kind", lube->new_str(vm, ev_queue[i].kind, strlen(ev_queue[i].kind)));
-        lube->object_set(vm, o, "data", lube->new_str(vm, ev_queue[i].data, strlen(ev_queue[i].data)));
+        const char *k = ev_queue[i].kind ? ev_queue[i].kind : "";
+        const char *d = ev_queue[i].data ? ev_queue[i].data : "";
+        lube->object_set(vm, o, "kind", lube->new_str(vm, k, strlen(k)));
+        lube->object_set(vm, o, "data", lube->new_str(vm, d, strlen(d)));
         lube->object_set(vm, o, "winId", lube->number_value((double)ev_queue[i].win_id));
         lube->list_push(list, o);
         free(ev_queue[i].kind);
@@ -2074,6 +2079,9 @@ static LubeValue fn_window_pump(LubeVM *vm, int argc, const LubeValue *argv) {
     }
     ev_count = 0;
     lube->lock_release(ev_lock);
+#else
+    (void)argc; (void)argv;
+#endif
     return list;
 }
 
@@ -2410,7 +2418,9 @@ LUBE_PLUGIN(lcontainer_os) {
     lube = api;
     if (api->version < 2) return -1;
     enrich_macos_gui_path();
+#if defined(__APPLE__)
     ev_lock = lube->lock_new();
+#endif
     pf_lock = lube->lock_new();
 
     jnull_type = lube->type(plugin, "JsonNull", 1, NULL, jnull_describe);
