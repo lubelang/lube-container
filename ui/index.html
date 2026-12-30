@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lube Container — Windows VMs &amp; Containers</title>
+  <link id="main-css" rel="stylesheet" href="/styles.css" />
+</head>
+<body class="theme-obsidian">
+  <div id="titlebar" class="titlebar">
+    <div class="tb-left">
+      <div class="tb-brand">
+        <span class="win-grid" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </span>
+        <span class="tb-name">Lube Container</span>
+      </div>
+      <span id="hv-pill" class="pill pill-accent">Apple Virtualization</span>
+    </div>
+
+    <div class="tb-center">
+      <span id="tb-host-summary" class="tb-meta">Detecting host hypervisor...</span>
+    </div>
+
+    <div class="tb-actions">
+      <span id="ws-pill" class="pill pill-muted">Connecting</span>
+      <button id="btn-top-new" class="btn btn-primary btn-sm tb-ctrl" data-tb="1">+ New Windows VM</button>
+      <button id="btn-top-theme" class="btn btn-ghost btn-sm tb-ctrl" data-tb="1" title="Toggle Theme">Theme</button>
+    </div>
+  </div>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="containers">
+          <span class="nav-ico">&#9638;</span>
+          <span>Containers</span>
+          <span id="nav-ct-count" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="create">
+          <span class="nav-ico">&#43;</span>
+          <span>New Windows VM</span>
+        </button>
+        <button class="nav-item" data-tab="images">
+          <span class="nav-ico">&#9707;</span>
+          <span>Images &amp; ISOs</span>
+          <span id="nav-img-count" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-tab="console">
+          <span class="nav-ico">&#9635;</span>
+          <span>Display &amp; Serial</span>
+        </button>
+        <button class="nav-item" data-tab="exec">
+          <span class="nav-ico">&gt;_</span>
+          <span>Guest PowerShell</span>
+        </button>
+        <button class="nav-item" data-tab="builder">
+          <span class="nav-ico">&#9881;</span>
+          <span>Containerfile</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section-label">Host Telemetry</div>
+      <div id="host-card" class="host-card">
+        <div class="kv-row"><span>OS / Arch</span><strong id="host-os-arch">—</strong></div>
+        <div class="kv-row"><span>CPU / RAM</span><strong id="host-cpu-ram">—</strong></div>
+        <div class="kv-row"><span>Disk Free</span><strong id="host-disk-free">—</strong></div>
+        <div class="kv-row"><span>Nested Virt</span><strong id="host-nested">—</strong></div>
+        <div class="kv-row"><span>Forwards</span><strong id="host-pf-count">0</strong></div>
+      </div>
+
+      <div class="sidebar-foot">
+        <span id="home-path" class="mono-dim">~/.lcontainer</span>
+        <span id="ver-tag" class="mono-dim">v0.1.0</span>
+      </div>
+    </aside>
+
+    <main class="main-stage">
+      <!-- TAB: CONTAINERS -->
+      <section id="tab-containers" class="tab-pane active">
+        <div class="split-containers">
+          <div class="ct-list-col">
+            <div class="col-header">
+              <h2>Windows Containers</h2>
+              <button id="btn-refresh" class="btn btn-ghost btn-xs">Refresh</button>
+            </div>
+            <div id="ct-list" class="ct-list"></div>
+          </div>
+
+          <div id="ct-detail" class="ct-detail">
+            <div class="empty-hero">
+              <div class="win-grid win-grid-lg"><span></span><span></span><span></span><span></span></div>
+              <h3>Host Real Windows Containers on Lube + Apple Silicon</h3>
+              <p>Zero-dependency C99 GPT/FAT32 + ISO9660/Joliet + APFS CoW engine paired with native Apple <code>Virtualization.framework</code>, VirtioGPU, VirtioFS <code>Z:\</code> shared folders, and unattended Windows 11 installation.</p>
+              <div class="empty-actions">
+                <button id="btn-empty-new" class="btn btn-primary">Create Windows Container</button>
+                <button id="btn-empty-uefi" class="btn btn-secondary">Create Bare-Metal UEFI Test VM</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: CREATE WIZARD -->
+      <section id="tab-create" class="tab-pane">
+        <div class="pane-scroll">
+          <div class="pane-header">
+            <div>
+              <h2>Create Windows Container / VM</h2>
+              <p class="sub">Generates sparse NVMe/VHDX disk + <code>autounattend.xml</code> + VirtIO/Agent <code>provision.iso</code>.</p>
+            </div>
+          </div>
+
+          <div id="preset-grid" class="preset-grid"></div>
+
+          <form id="create-form" class="card form-card">
+            <div class="form-grid">
+              <label class="field">
+                <span>Container Name</span>
+                <input id="f-name" type="text" placeholder="win11-dev" />
+              </label>
+              <label class="field">
+                <span>Disk Format</span>
+                <select id="f-format">
+                  <option value="raw">RAW Sparse (APFS CoW / Virtualization.framework)</option>
+                  <option value="vhdx">VHDX 1.0 (Hyper-V Portable)</option>
+                  <option value="vhd">VHD Fixed (Legacy Compatibility)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>CPU Cores (<strong id="f-cpus-val">4</strong>)</span>
+                <input id="f-cpus" type="range" min="1" max="10" value="4" />
+              </label>
+              <label class="field">
+                <span>Memory (<strong id="f-mem-val">4096 MB</strong>)</span>
+                <input id="f-mem" type="range" min="512" max="12288" step="512" value="4096" />
+              </label>
+              <label class="field">
+                <span>Virtual Disk Size (<strong id="f-disk-val">64 GB</strong>)</span>
+                <input id="f-disk" type="range" min="1" max="256" step="1" value="64" />
+              </label>
+              <label class="field">
+                <span>Port Forwards (host:guest, comma-sep)</span>
+                <input id="f-ports" type="text" value="3389:3389" placeholder="3389:3389, 8080:8080" />
+              </label>
+              <label class="field field-span2">
+                <span>Windows Installer ISO Path (optional — pick or leave empty for UEFI/PXE/Provision)</span>
+                <div class="input-row">
+                  <input id="f-iso" type="text" placeholder="/path/to/Win11_24H2_English_Arm64.iso" />
+                  <select id="f-iso-select" class="iso-quick-pick">
+                    <option value="">From Library...</option>
+                  </select>
+                </div>
+              </label>
+              <label class="field field-span2">
+                <span>Shared Host Folder (mounted inside Windows as Z:\ via VirtioFS)</span>
+                <div class="input-row">
+                  <input id="f-share" type="text" placeholder="Default (~/.lcontainer/containers/&lt;id&gt;/shared)" />
+                  <button id="btn-pick-share" type="button" class="btn btn-ghost">Browse...</button>
+                </div>
+              </label>
+              <label class="field">
+                <span>Windows Local Admin Username</span>
+                <input id="f-user" type="text" value="Admin" />
+              </label>
+              <label class="field">
+                <span>Windows Local Admin Password</span>
+                <input id="f-pass" type="text" value="lube" />
+              </label>
+            </div>
+
+            <div class="toggle-row">
+              <label class="check"><input id="f-graphics" type="checkbox" checked /> VirtioGPU Display + Keyboard/Pointer</label>
+              <label class="check"><input id="f-audio" type="checkbox" checked /> VirtioSound Audio</label>
+              <label class="check"><input id="f-spice" type="checkbox" checked /> Spice Clipboard Sync</label>
+              <label class="check"><input id="f-nested" type="checkbox" /> Nested Virtualization (WSL2/Hyper-V)</label>
+              <label class="check"><input id="f-start-now" type="checkbox" /> Start Immediately After Create</label>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Create Windows Container</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB: IMAGES & ISOs -->
+      <section id="tab-images" class="tab-pane">
+        <div class="pane-scroll">
+          <div class="pane-header">
+            <div>
+              <h2>Images, ISOs &amp; Driver Slipstreaming</h2>
+              <p class="sub">Import existing Windows ARM64 ISOs or VHDX disks using zero-copy APFS <code>clonefile()</code>, or query official builds.</p>
+            </div>
+            <div class="btn-group">
+              <button id="btn-import-media" class="btn btn-primary">+ Import ISO / VHDX</button>
+              <button id="btn-fetch-virtio" class="btn btn-secondary">Fetch VirtIO Drivers</button>
+              <button id="btn-fetch-uup" class="btn btn-ghost">Query UUP Catalog</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Remote ISO Pull</div>
+            <div class="input-row">
+              <input id="pull-url" type="text" placeholder="https://example.com/Win11_Arm64.iso" />
+              <input id="pull-name" type="text" placeholder="custom-name.iso (optional)" style="max-width:220px" />
+              <button id="btn-pull-iso" class="btn btn-secondary">Download &amp; Import</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Local Image Library</div>
+            <div id="images-list" class="table-wrap"></div>
+          </div>
+
+          <div id="uup-card" class="card" style="display:none">
+            <div class="card-title">Windows ARM64 UUP Catalog Results</div>
+            <div id="uup-list" class="table-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: DISPLAY & SERIAL CONSOLE -->
+      <section id="tab-console" class="tab-pane">
+        <div class="pane-scroll">
+          <div class="pane-header">
+            <div>
+              <h2>Native Windows Display &amp; Serial Console</h2>
+              <p class="sub" id="console-ct-subtitle">Select a container to control display, key combos, screenshots, and UART serial output.</p>
+            </div>
+            <div class="btn-group">
+              <button id="btn-open-vz-display" class="btn btn-primary">Open VZ Display Window</button>
+              <button id="btn-grab-shot" class="btn btn-secondary">Capture Display PNG</button>
+              <button id="btn-key-cad" class="btn btn-ghost">Ctrl+Alt+Del</button>
+              <button id="btn-key-enter" class="btn btn-ghost">Enter</button>
+              <button id="btn-key-esc" class="btn btn-ghost">Esc</button>
+            </div>
+          </div>
+
+          <div class="console-grid">
+            <div class="card">
+              <div class="card-title">Framebuffer Capture Preview</div>
+              <div id="vm-shot-box" class="shot-box">
+                <span>No display frame captured yet. Start a VM with Graphics enabled and click Capture Display PNG or Open VZ Display Window.</span>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title-row">
+                <span>VirtIO Serial / UEFI UART Console</span>
+                <button id="btn-poll-serial" class="btn btn-ghost btn-xs">Poll Serial</button>
+              </div>
+              <pre id="serial-log" class="terminal-out"></pre>
+              <div class="input-row">
+                <input id="serial-in" type="text" placeholder="Send characters to guest serial port..." />
+                <button id="btn-send-serial" class="btn btn-secondary btn-sm">Send</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: GUEST POWERSHELL -->
+      <section id="tab-exec" class="tab-pane">
+        <div class="pane-scroll">
+          <div class="pane-header">
+            <div>
+              <h2>Windows Guest Agent RPC &amp; PowerShell</h2>
+              <p class="sub">Executes over VMnet TCP port <code>4779</code> directly inside the running Windows guest.</p>
+            </div>
+            <div class="btn-group">
+              <button id="btn-guest-health" class="btn btn-secondary">Check Guest Health</button>
+              <button id="btn-launch-ps" class="btn btn-ghost">Launch PowerShell Window</button>
+              <button id="btn-launch-np" class="btn btn-ghost">Launch Notepad</button>
+            </div>
+          </div>
+
+          <div class="chip-row">
+            <button class="chip quick-ps" data-cmd="Get-ComputerInfo | Select-Object CsName,OsName,OsBuildNumber,OsArchitecture | Format-List">System Info</button>
+            <button class="chip quick-ps" data-cmd="Get-PSDrive -PSProvider FileSystem">Drives (C: / Z:)</button>
+            <button class="chip quick-ps" data-cmd="Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 12 Name,Id,CPU | Format-Table -AutoSize">Top Processes</button>
+            <button class="chip quick-ps" data-cmd="ipconfig /all">Network Config</button>
+            <button class="chip quick-ps" data-cmd="dir C:\">List C:\</button>
+          </div>
+
+          <div class="card">
+            <div class="input-row">
+              <input id="ps-cmd" type="text" class="mono-input" value="Get-Date; hostname; whoami" placeholder="Enter PowerShell command..." />
+              <button id="btn-run-ps" class="btn btn-primary">Run on Windows</button>
+            </div>
+            <pre id="ps-out" class="terminal-out terminal-tall">Ready. Select a running Windows container with Lube Guest Agent active on port 4779.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: CONTAINERFILE STUDIO -->
+      <section id="tab-builder" class="tab-pane">
+        <div class="pane-scroll">
+          <div class="pane-header">
+            <div>
+              <h2>Windows Containerfile Studio</h2>
+              <p class="sub">Declaratively compile base preset, environment variables, setup scripts, exposed ports, and shared volumes.</p>
+            </div>
+            <div class="btn-group">
+              <input id="cf-name" type="text" placeholder="custom-win-box" style="width:180px" />
+              <button id="btn-build-cf" class="btn btn-primary">Build Container</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <textarea id="cf-editor" class="cf-editor" spellcheck="false">FROM win11-arm64-pro
+USER Admin
+WORKDIR C:\workspace
+ENV LUBE_ENV=production
+ENV PATH=C:\Tools;%PATH%
+EXPOSE 3389
+EXPOSE 8080
+VOLUME ./shared:Z:\
+RUN mkdir C:\workspace
+RUN winget --version
+CMD powershell.exe -NoLogo</textarea>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-host" class="toast-host"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

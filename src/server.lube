@@ -1,0 +1,530 @@
+// server.lube - Embedded HTTP/1.1 + WebSocket RPC Server, Hot-Reload Watcher & Timelapse Engine
+import fs
+import net
+import lcontainer_os
+import "state"
+import "unattend"
+import "iso_manager"
+import "runtime"
+import "menus"
+
+fn content_type_for(path: str): str {
+  imut p = path.lower()
+  if p.ends_with(".html") { return "text/html; charset=utf-8" }
+  if p.ends_with(".css") { return "text/css; charset=utf-8" }
+  if p.ends_with(".js") { return "application/javascript; charset=utf-8" }
+  if p.ends_with(".json") { return "application/json; charset=utf-8" }
+  if p.ends_with(".svg") { return "image/svg+xml" }
+  if p.ends_with(".png") { return "image/png" }
+  if p.ends_with(".jpg") or p.ends_with(".jpeg") { return "image/jpeg" }
+  return "application/octet-stream"
+}
+
+fn send_http_bytes(sock, status: Number, reason: str, ctype: str, b: Bytes) {
+  imut hdr = "HTTP/1.1 {status} {reason}\r\n" +
+    "Content-Type: {ctype}\r\n" +
+    "Content-Length: {len(b)}\r\n" +
+    "Cache-Control: no-store\r\n" +
+    "Connection: close\r\n\r\n"
+  try {
+    sock.send(hdr)
+    if len(b) > 0 { sock.send(b) }
+  } catch _ {}
+  try { sock.close() } catch _ {}
+}
+
+fn send_http_response(sock, status: Number, reason: str, ctype: str, body: str) {
+  send_http_bytes(sock, status, reason, ctype, Bytes(body))
+}
+
+fn ws_broadcast(&app, payload: Object) {
+  imut txt = lcontainer_os.json_stringify(payload, false)
+  imut frame = lcontainer_os.ws_encode(txt, 1)
+  for c in app.clients {
+    if c.is_ws and c.sock.is_open() {
+      try { c.sock.send(frame) } catch _ {}
+    }
+  }
+}
+
+fn build_state_payload(&app): Object {
+  mut reg = app.registry
+  imut views = sync_container_runtime(&reg)
+  app.registry = reg
+  return {
+    type: "state_sync",
+    version: LCONTAINER_VERSION,
+    commit: LCONTAINER_COMMIT,
+    homeDir: lcontainer_home_dir(),
+    host: lcontainer_os.host_info(lcontainer_home_dir()),
+    hypervisor: lcontainer_os.vm_caps(),
+    prefs: app.prefs,
+    presets: preset_catalog(),
+    containers: views,
+    images: get(reg, "images", []),
+    snapshots: get(reg, "snapshots", []),
+    portForwards: lcontainer_os.pf_list(),
+    selectedId: get(reg, "selectedId", ""),
+    hotCount: app.hot_count
+  }
+}
+
+fn capture_timelapse_frame(&app, label: str): Object {
+  app.pending_snap_at = 0.0
+  if app.win_id <= 0 { return {ok: false, error: "No active native window"} }
+  imut tdir = "{app.app_dir}/timelapse"
+  lcontainer_os.ensure_dir(tdir)
+  app.snap_seq += 1
+  mut seq_s = str(app.snap_seq)
+  while len(seq_s) < 3 { seq_s = "0" + seq_s }
+  imut safe_lbl = sanitize_name(label)
+  imut out_png = "{tdir}/frame_{seq_s}_{safe_lbl}.png"
+  imut ok = lcontainer_os.window_snapshot(app.win_id, out_png, 1360)
+  return {ok: ok, path: out_png, seq: app.snap_seq}
+}
+
+fn dispatch_rpc(&app, method: str, params: Object): Object {
+  mut reg = app.registry
+
+  if method == "state.get" {
+    return build_state_payload(&app)
+  }
+
+  if method == "state.select" {
+    reg["selectedId"] = str(get(params, "id", ""))
+    save_registry(reg)
+    app.registry = reg
+    return {ok: true, selectedId: reg.selectedId}
+  }
+
+  if method == "prefs.set" {
+    mut p = app.prefs
+    for k, v in params { p[k] = v }
+    save_prefs(p)
+    app.prefs = p
+    if app.win_id > 0 and has(params, "theme") {
+      imut is_dark = str(get(p, "theme", "obsidian")) != "light"
+      lcontainer_os.window_set_appearance(app.win_id, is_dark)
+    }
+    return {ok: true, prefs: p}
+  }
+
+  if method == "container.create" {
+    imut res = container_create(&reg, params)
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "container.start" {
+    imut res = container_start(&reg, str(get(params, "id", "")), get(params, "showDisplay", false))
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "container.stop" {
+    imut res = container_stop(&reg, str(get(params, "id", "")), get(params, "force", false))
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "container.pause" {
+    imut res = container_pause(reg, str(get(params, "id", "")))
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "container.resume" {
+    imut res = container_resume(reg, str(get(params, "id", "")))
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "container.remove" {
+    imut res = container_remove(&reg, str(get(params, "id", "")), get(params, "deleteFiles", true))
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "container.clone" {
+    imut res = container_clone(&reg, str(get(params, "id", "")), str(get(params, "name", "")))
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "container.openDisplay" {
+    return container_open_display(reg, str(get(params, "id", "")))
+  }
+
+  if method == "container.hideDisplay" {
+    return container_hide_display(reg, str(get(params, "id", "")))
+  }
+
+  if method == "container.sendKeys" {
+    return container_send_keys(reg, str(get(params, "id", "")), str(get(params, "combo", "")))
+  }
+
+  if method == "container.screenshot" {
+    return container_screenshot(reg, str(get(params, "id", "")), str(get(params, "outPng", "")))
+  }
+
+  if method == "container.logs" {
+    return container_logs(reg, str(get(params, "id", "")))
+  }
+
+  if method == "container.serialWrite" {
+    imut req = require_container(reg, str(get(params, "id", "")))
+    if not req.ok { return req }
+    return {ok: lcontainer_os.vm_serial_write(str(req.container.id), str(get(params, "text", "")))}
+  }
+
+  if method == "container.qemuCmd" {
+    imut req = require_container(reg, str(get(params, "id", "")))
+    if not req.ok { return req }
+    return {ok: true, cmd: qemu_command_preview(req.container)}
+  }
+
+  if method == "container.exec" {
+    return container_exec(reg, str(get(params, "id", "")), str(get(params, "cmd", "")))
+  }
+
+  if method == "container.health" {
+    return container_guest_health(reg, str(get(params, "id", "")))
+  }
+
+  if method == "container.launchApp" {
+    return container_launch_app(reg, str(get(params, "id", "")), str(get(params, "app", "")), str(get(params, "args", "")))
+  }
+
+  if method == "container.previewUnattend" {
+    imut cid = str(get(params, "id", ""))
+    mut cfg = params
+    if cid != "" {
+      imut req = require_container(reg, cid)
+      if req.ok { cfg = req.container }
+    }
+    return {
+      ok: true,
+      autounattendXml: generate_autounattend_xml(cfg),
+      guestAgentPs1: generate_guest_agent_ps1(str(get(cfg, "agentToken", "preview-token"))),
+      setupCmd: generate_setup_cmd(cfg, get(cfg, "runs", []), get(cfg, "env", {}))
+    }
+  }
+
+  if method == "container.buildContainerfile" {
+    imut content = str(get(params, "content", ""))
+    mut cf_path = str(get(params, "path", ""))
+    if content != "" {
+      ensure_home_tree()
+      cf_path = "{lcontainer_home_dir()}/last.Containerfile"
+      write_file(cf_path, content)
+    }
+    imut res = container_build_file(&reg, cf_path, str(get(params, "name", "")), params)
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "snapshot.create" {
+    imut res = container_snapshot_create(&reg, str(get(params, "id", "")), str(get(params, "name", "")))
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "snapshot.restore" {
+    imut res = container_snapshot_restore(&reg, str(get(params, "id", "")), str(get(params, "snapId", "")))
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "port.add" {
+    imut res = port_forward_add(&reg, str(get(params, "id", "")), Number(get(params, "hostPort", 0), 0), Number(get(params, "guestPort", 0), 0), str(get(params, "label", "")))
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "port.stop" {
+    imut ok = lcontainer_os.pf_stop(Number(get(params, "ruleId", 0), 0))
+    ws_broadcast(&app, build_state_payload(&app))
+    return {ok: ok}
+  }
+
+  if method == "media.importDialog" {
+    imut picked = lcontainer_os.dialog_open({files: true, folders: false, multiple: false, title: "Import Windows ISO, VHDX, VHD or RAW Disk"})
+    if len(picked) == 0 { return {ok: false, cancelled: true} }
+    imut res = import_image_into_registry(&reg, str(picked[0]), str(get(params, "name", "")), get(params, "copyCow", true))
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "media.pickFolder" {
+    imut picked = lcontainer_os.dialog_open({files: false, folders: true, multiple: false, title: "Select Host Shared Folder for Z:\\"})
+    if len(picked) == 0 { return {ok: false, cancelled: true} }
+    return {ok: true, path: str(picked[0])}
+  }
+
+  if method == "media.inspect" {
+    return inspect_media(str(get(params, "path", "")))
+  }
+
+  if method == "media.fetchVirtio" {
+    imut res = fetch_virtio_win(&reg)
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "media.fetchUup" {
+    return fetch_windows_catalog(str(get(params, "query", "Windows 11 arm64")))
+  }
+
+  if method == "media.pullIso" {
+    imut res = pull_remote_iso(&reg, str(get(params, "url", "")), str(get(params, "name", "")))
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "window.action" {
+    if app.win_id > 0 {
+      return {ok: lcontainer_os.window_action(app.win_id, str(get(params, "action", "front")))}
+    }
+    return {ok: false}
+  }
+
+  if method == "ui.snapshot" {
+    return capture_timelapse_frame(&app, str(get(params, "label", "manual")))
+  }
+
+  return {ok: false, error: "Unknown RPC method: {method}"}
+}
+
+fn handle_ws_rpc(&app, &client, msg: Object) {
+  imut req_id = get(msg, "id", "")
+  imut method = str(get(msg, "method", ""))
+  imut params = get(msg, "params", {})
+  mut res = {}
+  try {
+    res = dispatch_rpc(&app, method, params)
+  } catch err {
+    res = {ok: false, error: str(err)}
+  }
+  imut reply = {type: "rpc_result", id: req_id, method: method, result: res}
+  try {
+    client.sock.send(lcontainer_os.ws_encode(lcontainer_os.json_stringify(reply, false), 1))
+  } catch _ {}
+}
+
+fn handle_http_request(&app, &client, head: str, body_bytes: Bytes) {
+  imut lines = head.split("\r\n")
+  imut req_parts = lines[0].split(" ")
+  mut http_method = "GET"
+  mut raw_url = "/"
+  if len(req_parts) >= 2 {
+    http_method = req_parts[0].upper()
+    raw_url = req_parts[1]
+  }
+  mut url_path = raw_url
+  mut query_str = ""
+  imut qpos = raw_url.index_of("?")
+  if qpos >= 0 {
+    url_path = raw_url.slice(0, qpos)
+    query_str = raw_url.slice(qpos + 1)
+  }
+
+  mut is_ws_upgrade = false
+  mut ws_key = ""
+  for ln in lines {
+    imut low = ln.lower()
+    if low.starts_with("upgrade:") and low.index_of("websocket") >= 0 { is_ws_upgrade = true }
+    if low.starts_with("sec-websocket-key:") { ws_key = ln.slice(18).trim() }
+  }
+
+  if is_ws_upgrade and ws_key != "" {
+    imut acc = lcontainer_os.ws_accept_key(ws_key)
+    imut hs = "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      "Sec-WebSocket-Accept: {acc}\r\n\r\n"
+    try {
+      client.sock.send(hs)
+      client.is_ws = true
+      client.buf = Bytes()
+      imut init_pkt = lcontainer_os.ws_encode(lcontainer_os.json_stringify(build_state_payload(&app), false), 1)
+      client.sock.send(init_pkt)
+    } catch _ {
+      try { client.sock.close() } catch _ {}
+    }
+    return
+  }
+
+  client.buf = Bytes()
+
+  if url_path == "/__lc/health" {
+    send_http_response(client.sock, 200, "OK", "application/json", lcontainer_os.json_stringify({
+      ok: true,
+      version: LCONTAINER_VERSION,
+      hotCount: app.hot_count,
+      winId: app.win_id
+    }))
+    return
+  }
+
+  if url_path == "/__lc/snapshot" {
+    mut lbl = "api_snap"
+    for kv in query_str.split("&") {
+      if kv.starts_with("label=") { lbl = kv.slice(6) }
+    }
+    imut sres = capture_timelapse_frame(&app, lbl)
+    send_http_response(client.sock, 200, "OK", "application/json", lcontainer_os.json_stringify(sres))
+    return
+  }
+
+  if url_path == "/__lc/eval" and http_method == "POST" {
+    mut ok = false
+    if app.win_id > 0 {
+      ok = lcontainer_os.window_eval(app.win_id, body_bytes.decode())
+    }
+    send_http_response(client.sock, 200, "OK", "application/json", lcontainer_os.json_stringify({ok: ok}))
+    return
+  }
+
+  if url_path == "/__lc/rpc" and http_method == "POST" {
+    imut req = lcontainer_os.json_parse(body_bytes.decode(), {})
+    mut res = {}
+    try {
+      res = dispatch_rpc(&app, str(get(req, "method", "")), get(req, "params", {}))
+    } catch err {
+      res = {ok: false, error: str(err)}
+    }
+    send_http_response(client.sock, 200, "OK", "application/json", lcontainer_os.json_stringify(res))
+    return
+  }
+
+  mut rel = url_path
+  if rel == "/" { rel = "/index.html" }
+  if rel.index_of("..") >= 0 {
+    send_http_response(client.sock, 403, "Forbidden", "text/plain", "Forbidden")
+    return
+  }
+  mut disk_path = "{app.app_dir}/ui{rel}"
+  if rel.starts_with("/resources/") { disk_path = "{app.app_dir}{rel}" }
+  if fs.exists(disk_path) and not fs.is_dir(disk_path) {
+    send_http_bytes(client.sock, 200, "OK", content_type_for(disk_path), fs.read_bytes(disk_path))
+  } else {
+    send_http_response(client.sock, 404, "Not Found", "text/plain", "Not Found: {rel}")
+  }
+}
+
+fn step_server(&app) {
+  if app.pending_snap_at > 0.0 and now() >= app.pending_snap_at {
+    capture_timelapse_frame(&app, app.pending_snap_label)
+  }
+
+  for sock in app.server_sock.accept() {
+    app.clients.push({sock: sock, is_ws: false, buf: Bytes()})
+  }
+  if len(app.clients) == 0 { return }
+
+  mut i = 0
+  while i < len(app.clients) {
+    mut c = app.clients[i]
+    if c.sock.is_open() {
+      imut chunk = c.sock.receive()
+      if len(chunk) > 0 { c.buf = c.buf + chunk }
+      if not c.is_ws and len(c.buf) > 0 {
+        imut raw_txt = c.buf.decode()
+        imut sep_idx = raw_txt.index_of("\r\n\r\n")
+        if sep_idx >= 0 {
+          imut head = raw_txt.slice(0, sep_idx)
+          imut head_byte_len = len(Bytes(head + "\r\n\r\n"))
+          imut rest = c.buf.slice(head_byte_len)
+          mut need_len = 0
+          for hln in head.split("\r\n") {
+            if hln.lower().starts_with("content-length:") {
+              need_len = Number(hln.slice(15).trim(), 0)
+            }
+          }
+          if len(rest) >= need_len {
+            handle_http_request(&app, &c, head, rest)
+          }
+        }
+      }
+      if c.is_ws and len(c.buf) > 0 {
+        imut dec = lcontainer_os.ws_decode(c.buf)
+        if dec.consumed > 0 {
+          c.buf = c.buf.slice(dec.consumed)
+          for fr in dec.frames {
+            if fr.opcode == 8 {
+              c.sock.close()
+            } else if fr.opcode == 9 {
+              c.sock.send(lcontainer_os.ws_encode(fr.data, 10))
+            } else if fr.opcode == 1 and fr.text != "" {
+              try {
+                imut msg = lcontainer_os.json_parse(fr.text, {})
+                handle_ws_rpc(&app, &c, msg)
+              } catch err {
+                print("lcontainer rpc error:", err)
+              }
+            }
+          }
+        }
+      }
+    }
+    app.clients[i] = c
+    i += 1
+  }
+  app.clients = app.clients.filter(fn(c) => c.sock.is_open())
+}
+
+fn scan_ui_mtimes(ui_dir: str): Object {
+  mut m = {}
+  if not fs.exists(ui_dir) { return m }
+  for name in fs.list_dir(ui_dir) {
+    imut full = "{ui_dir}/{name}"
+    if not fs.is_dir(full) { m[name] = lcontainer_os.mtime_ms(full) }
+  }
+  return m
+}
+
+fn poll_hot_reload(&app) {
+  imut t = now()
+  if t - app.last_hot_check < 0.14 { return }
+  app.last_hot_check = t
+
+  mut lube_changed = str[]
+  try { lube_changed = hot_reload() } catch _ {}
+  if len(lube_changed) > 0 {
+    app.hot_count += 1
+    if app.win_id > 0 { try { lcontainer_os.menu_set(build_app_menus()) } catch _ {} }
+    ws_broadcast(&app, build_state_payload(&app))
+  }
+
+  imut cur_ui = scan_ui_mtimes("{app.app_dir}/ui")
+  mut css_changed = str[]
+  mut js_changed = str[]
+  for fname, mt in cur_ui {
+    imut prev_mt = get(app.ui_mtimes, fname, 0)
+    if not has(app.ui_mtimes, fname) or mt > prev_mt {
+      if fname.ends_with(".css") { css_changed.push(fname) }
+      else { js_changed.push(fname) }
+    }
+  }
+  app.ui_mtimes = cur_ui
+
+  if len(css_changed) > 0 and len(js_changed) == 0 {
+    app.hot_count += 1
+    ws_broadcast(&app, {type: "hot_reload", target: "css", files: css_changed, count: app.hot_count})
+  } else if len(js_changed) > 0 {
+    app.hot_count += 1
+    if app.win_id > 0 { lcontainer_os.window_action(app.win_id, "reload") }
+    else { ws_broadcast(&app, {type: "hot_reload", target: "ui", files: js_changed + css_changed, count: app.hot_count}) }
+  }
+}

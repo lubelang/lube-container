@@ -1,0 +1,243 @@
+// state.lube - Home Directory Layout, Presets, Persistent Registry, MAC & Lease Discovery
+import fs
+import sys
+import lcontainer_os
+
+imut LCONTAINER_VERSION = "0.1.0"
+imut LCONTAINER_COMMIT = "lcontainer-c99-vz-0100"
+
+fn lcontainer_home_dir(): str {
+  imut custom = sys.env("LCONTAINER_HOME", "")
+  if custom != "" { return custom }
+  imut home = sys.env("HOME", sys.env("USERPROFILE", "."))
+  return "{home}/.lcontainer"
+}
+
+fn containers_dir(): str => "{lcontainer_home_dir()}/containers"
+fn images_dir(): str => "{lcontainer_home_dir()}/images"
+fn isos_dir(): str => "{lcontainer_home_dir()}/isos"
+fn snapshots_dir(): str => "{lcontainer_home_dir()}/snapshots"
+
+fn ensure_home_tree() {
+  lcontainer_os.ensure_dir(lcontainer_home_dir())
+  lcontainer_os.ensure_dir(containers_dir())
+  lcontainer_os.ensure_dir(images_dir())
+  lcontainer_os.ensure_dir(isos_dir())
+  lcontainer_os.ensure_dir(snapshots_dir())
+}
+
+fn rm_rf(path: str) {
+  if path == "" or path == "/" or not fs.exists(path) { return }
+  if sys.platform() == "windows" {
+    imut winp = path.replace("/", "\\")
+    lcontainer_os.exec_command("rmdir /s /q \"{winp}\" 2>NUL || del /f /q \"{winp}\" 2>NUL")
+  } else {
+    lcontainer_os.exec_command("rm -rf \"{path}\"")
+  }
+}
+
+fn preset_catalog(): List {
+  return [
+    {
+      id: "win11-arm64-pro",
+      name: "Windows 11 Pro (ARM64)",
+      tag: "win11:24h2-arm64",
+      arch: "arm64",
+      defaultCpus: 4,
+      defaultMemMB: 4096,
+      defaultDiskGB: 64,
+      description: "Full Windows 11 24H2 ARM64 Desktop + Prism x64/x86 emulation, NVMe boot, VirtioGPU 3D, VirtioFS Z:\\ share & Lube Guest Agent",
+      downloadUrl: "https://www.microsoft.com/en-us/software-download/windows11arm64",
+      uupSearch: "Windows 11 arm64"
+    },
+    {
+      id: "win11-arm64-ltsc",
+      name: "Windows 11 Enterprise LTSC (ARM64)",
+      tag: "win11-ltsc:24h2-arm64",
+      arch: "arm64",
+      defaultCpus: 4,
+      defaultMemMB: 4096,
+      defaultDiskGB: 48,
+      description: "Stripped long-term servicing Windows 11 without Store bloat; sub-15s boot for headless builds, CI & MSVC/Edge/Office",
+      downloadUrl: "https://www.microsoft.com/en-us/evalcenter/evaluate-windows-11-enterprise",
+      uupSearch: "Windows 11 LTSC arm64"
+    },
+    {
+      id: "tiny11-arm64",
+      name: "Tiny11 Compact Windows (ARM64)",
+      tag: "tiny11:arm64",
+      arch: "arm64",
+      defaultCpus: 2,
+      defaultMemMB: 3072,
+      defaultDiskGB: 32,
+      description: "Ultra-lean 2-3 GB footprint Windows environment with unattended local account & PowerShell remote execution",
+      downloadUrl: "https://www.microsoft.com/en-us/software-download/windows11arm64",
+      uupSearch: "Windows 11 Home arm64"
+    },
+    {
+      id: "win-server-2025",
+      name: "Windows Server 2025 (ARM64/x64)",
+      tag: "win-server:2025",
+      arch: "arm64",
+      defaultCpus: 4,
+      defaultMemMB: 4096,
+      defaultDiskGB: 64,
+      description: "Windows Server container & CI build host with OpenSSH, WinRM, IIS and PowerShell 7 provisioning",
+      downloadUrl: "https://www.microsoft.com/en-us/evalcenter/evaluate-windows-server-2025",
+      uupSearch: "Windows Server 2025 arm64"
+    },
+    {
+      id: "uefi-arm64-test",
+      name: "Bare-Metal UEFI ARM64 Micro-Container",
+      tag: "uefi:arm64-test",
+      arch: "arm64",
+      defaultCpus: 2,
+      defaultMemMB: 512,
+      defaultDiskGB: 1,
+      description: "Minimal GPT + FAT32 EFI System Partition image for instant hypervisor & UEFI firmware verification",
+      downloadUrl: "",
+      uupSearch: ""
+    }
+  ]
+}
+
+fn find_preset(pid: str): Object {
+  for p in preset_catalog() {
+    if p.id == pid or p.tag == pid { return p }
+  }
+  return preset_catalog()[0]
+}
+
+fn sanitize_name(s: str): str {
+  mut out = ""
+  for ch in s.lower() {
+    if (ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "-" or ch == "_" {
+      out = out + ch
+    } else if len(out) > 0 and not out.ends_with("-") {
+      out = out + "-"
+    }
+  }
+  while out.ends_with("-") { out = out.slice(0, len(out) - 1) }
+  if out == "" { return "win-vm" }
+  return out
+}
+
+fn hex_byte(v: Number): str {
+  imut hx = "0123456789abcdef"
+  imut hi = int(floor((v % 256) / 16))
+  imut lo = int(v % 16)
+  return hx[hi] + hx[lo]
+}
+
+fn generate_mac_addr(seed: str): str {
+  imut h = str(lcontainer_os.hash_text(seed + str(now())).sha256)
+  // Unicast + locally administered byte 02:xx:xx:xx:xx:xx (cleanly matches vmnet DHCP)
+  return "02:{h.slice(0, 2)}:{h.slice(2, 4)}:{h.slice(4, 6)}:{h.slice(6, 8)}:{h.slice(8, 10)}"
+}
+
+fn generate_agent_token(seed: str): str {
+  imut h = str(lcontainer_os.hash_text("tok:" + seed + str(now())).sha256)
+  return h.slice(0, 32)
+}
+
+fn default_prefs(): Object {
+  return {
+    theme: "obsidian",
+    defaultCpus: 4,
+    defaultMemMB: 4096,
+    defaultDiskGB: 64,
+    defaultUsername: "Admin",
+    defaultPassword: "lube",
+    autoShowDisplay: true,
+    spiceClipboard: true,
+    enableAudio: true
+  }
+}
+
+fn default_registry(): Object {
+  return {
+    version: LCONTAINER_VERSION,
+    containers: [],
+    images: [],
+    snapshots: [],
+    selectedId: ""
+  }
+}
+
+fn load_prefs(): Object {
+  ensure_home_tree()
+  imut p = "{lcontainer_home_dir()}/prefs.json"
+  mut obj = default_prefs()
+  if fs.exists(p) {
+    try {
+      imut parsed = lcontainer_os.json_parse(read_file(p), {})
+      for k, v in parsed { obj[k] = v }
+    } catch _ {}
+  }
+  return obj
+}
+
+fn save_prefs(prefs: Object) {
+  ensure_home_tree()
+  write_file("{lcontainer_home_dir()}/prefs.json", lcontainer_os.json_stringify(prefs, true) + "\n")
+}
+
+fn load_registry(): Object {
+  ensure_home_tree()
+  imut p = "{lcontainer_home_dir()}/registry.json"
+  mut reg = default_registry()
+  if fs.exists(p) {
+    try {
+      imut parsed = lcontainer_os.json_parse(read_file(p), {})
+      if has(parsed, "containers") { reg["containers"] = parsed.containers }
+      if has(parsed, "images") { reg["images"] = parsed.images }
+      if has(parsed, "snapshots") { reg["snapshots"] = parsed.snapshots }
+      if has(parsed, "selectedId") { reg["selectedId"] = parsed.selectedId }
+    } catch _ {}
+  }
+  return reg
+}
+
+fn save_registry(reg: Object) {
+  ensure_home_tree()
+  write_file("{lcontainer_home_dir()}/registry.json", lcontainer_os.json_stringify(reg, true) + "\n")
+}
+
+fn find_container_index(reg: Object, query: str): Number {
+  imut cts = get(reg, "containers", [])
+  mut i = 0
+  while i < len(cts) {
+    imut c = cts[i]
+    if str(c.id) == query or str(c.name).lower() == query.lower() { return i }
+    i += 1
+  }
+  i = 0
+  while i < len(cts) {
+    imut c = cts[i]
+    if str(c.id).starts_with(query) { return i }
+    i += 1
+  }
+  return -1
+}
+
+fn norm_mac(m: str): str {
+  mut out = ""
+  for p in m.lower().split(":") {
+    mut seg = p
+    if len(seg) == 1 { seg = "0" + seg }
+    if out == "" { out = seg } else { out = out + ":" + seg }
+  }
+  return out
+}
+
+fn lookup_ip_for_mac(mac: str): str {
+  if mac == "" { return "" }
+  imut target = norm_mac(mac)
+  imut leases = lcontainer_os.dhcp_leases()
+  for l in leases {
+    if norm_mac(str(get(l, "mac", ""))) == target {
+      return str(get(l, "ip", ""))
+    }
+  }
+  return ""
+}

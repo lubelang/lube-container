@@ -1,0 +1,188 @@
+// iso_manager.lube - Windows 11 ISO/VHDX Acquisition, VirtIO Driver Slipstreaming & Provisioning ISO Builder
+import fs
+import lcontainer_os
+import "state"
+import "unattend"
+
+imut VIRTIO_STABLE_URL = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+imut MS_WIN11_ARM64_PAGE = "https://www.microsoft.com/en-us/software-download/windows11arm64"
+
+fn build_provision_iso_for_container(ct: Object, extra_runs: List = [], extra_envs: Object = {}): Object {
+  imut p_iso = str(ct.provisionIsoPath)
+  imut uxml = generate_autounattend_xml(ct)
+  imut ag_ps1 = generate_guest_agent_ps1(str(get(ct, "agentToken", "")))
+  imut setup_cmd = generate_setup_cmd(ct, extra_runs, extra_envs)
+  imut manifest = lcontainer_os.json_stringify({
+    id: ct.id,
+    name: ct.name,
+    preset: ct.preset,
+    arch: ct.arch,
+    agentPort: 4779,
+    shareTag: get(ct, "shareTag", "lube-share")
+  }, true)
+
+  mut entries = [
+    {isoPath: "autounattend.xml", text: uxml},
+    {isoPath: "lube-guest-agent.ps1", text: ag_ps1},
+    {isoPath: "lube-setup.cmd", text: setup_cmd},
+    {isoPath: "lube-manifest.json", text: manifest}
+  ]
+
+  // Include staged OEM VirtIO driver markers or slipstreamed host files if present
+  imut virtio_cache = "{isos_dir()}/virtio-drivers"
+  if fs.exists(virtio_cache) and fs.is_dir(virtio_cache) {
+    for fname in fs.list_dir(virtio_cache) {
+      imut fp = "{virtio_cache}/{fname}"
+      if not fs.is_dir(fp) {
+        entries.push({isoPath: "virtio/{fname}", srcPath: fp})
+      }
+    }
+  } else {
+    entries.push({isoPath: "virtio/README.txt", text: "Attach or download virtio-win.iso via 'lcontainer fetch-virtio' to slipstream Viostor/NetKVM/VioFS/VioGPU drivers.\n"})
+  }
+
+  return lcontainer_os.iso_build(p_iso, entries, "LUBE_PROV")
+}
+
+fn inspect_media(path: str): Object {
+  if not fs.exists(path) {
+    return {ok: false, error: "File not found: {path}"}
+  }
+  imut d = lcontainer_os.disk_inspect(path)
+  if str(get(d, "format", "")) == "iso9660" {
+    imut iso = lcontainer_os.iso_inspect(path)
+    mut merged = d
+    for k, v in iso { merged[k] = v }
+    merged["kind"] = "iso"
+    return merged
+  }
+  mut out = d
+  out["kind"] = get(d, "format", "raw")
+  return out
+}
+
+fn import_image_into_registry(&reg, src_path: str, custom_name: str = "", copy_cow: Bool = true): Object {
+  ensure_home_tree()
+  if not fs.exists(src_path) {
+    return {ok: false, error: "Source media not found: {src_path}"}
+  }
+  imut info = inspect_media(src_path)
+  imut lower = src_path.lower()
+  mut kind = "raw"
+  if lower.ends_with(".iso") { kind = "iso" }
+  else if lower.ends_with(".vhdx") { kind = "vhdx" }
+  else if lower.ends_with(".vhd") { kind = "vhd" }
+
+  imut base = src_path.split("/")[-1]
+  mut img_name = base
+  if custom_name != "" { img_name = custom_name }
+  mut dst_dir = images_dir()
+  if kind == "iso" { dst_dir = isos_dir() }
+  mut dst_path = src_path
+  mut clone_method = "reference"
+  if copy_cow and not src_path.starts_with(dst_dir) {
+    dst_path = "{dst_dir}/{base}"
+    imut cr = lcontainer_os.disk_clone(src_path, dst_path)
+    if not get(cr, "ok", false) {
+      return {ok: false, error: "Failed cloning media to {dst_path}"}
+    }
+    clone_method = str(get(cr, "method", "copy"))
+  }
+
+  imut id_hash = str(lcontainer_os.hash_text("img:{dst_path}:{now()}").sha256).slice(0, 12)
+  imut rec = {
+    id: id_hash,
+    name: img_name,
+    kind: kind,
+    arch: str(get(info, "arch", "arm64")),
+    path: dst_path,
+    sizeBytes: fs.file_size(dst_path),
+    format: str(get(info, "format", kind)),
+    hasAutounattend: get(info, "hasAutounattend", false),
+    hasWindowsSources: get(info, "hasWindowsSources", false),
+    hasEfi: get(info, "hasEfi", false),
+    cloneMethod: clone_method,
+    addedAt: int(time())
+  }
+  mut imgs = get(reg, "images", [])
+  mut updated = []
+  for it in imgs {
+    if str(it.path) != dst_path { updated.push(it) }
+  }
+  updated.push(rec)
+  reg["images"] = updated
+  save_registry(reg)
+  return {ok: true, image: rec}
+}
+
+fn fetch_virtio_win(&reg): Object {
+  ensure_home_tree()
+  imut dst = "{isos_dir()}/virtio-win.iso"
+  imut res = lcontainer_os.exec_command("curl -fSL --connect-timeout 15 --max-time 600 -o \"{dst}\" \"{VIRTIO_STABLE_URL}\"")
+  if not get(res, "ok", false) {
+    return {
+      ok: false,
+      error: "Failed downloading virtio-win.iso",
+      output: get(res, "output", ""),
+      url: VIRTIO_STABLE_URL
+    }
+  }
+  imut imported = import_image_into_registry(&reg, dst, "virtio-win-stable.iso", false)
+  imut hashes = lcontainer_os.hash_file(dst)
+  return {
+    ok: true,
+    path: dst,
+    sizeBytes: fs.file_size(dst),
+    sha256: get(hashes, "sha256", ""),
+    image: get(imported, "image", {})
+  }
+}
+
+fn fetch_windows_catalog(query: str = "Windows 11 arm64"): Object {
+  // Query public UUP dump catalog API for latest official Windows ARM64 builds
+  imut q_enc = query.replace(" ", "%20")
+  imut url = "https://api.uupdump.net/listid.php?search={q_enc}&sortByDate=1"
+  imut cmd = "curl -fsSL --connect-timeout 10 --max-time 20 \"{url}\""
+  imut res = lcontainer_os.exec_command(cmd)
+  if get(res, "ok", false) {
+    try {
+      imut parsed = lcontainer_os.json_parse(str(get(res, "output", "\{}")), {})
+      imut builds_obj = get(get(parsed, "response", {}), "builds", {})
+      mut builds = []
+      for k, b in builds_obj {
+        builds.push({
+          uuid: str(get(b, "uuid", k)),
+          title: str(get(b, "title", "")),
+          build: str(get(b, "build", "")),
+          arch: str(get(b, "arch", "arm64")),
+          created: get(b, "created", 0)
+        })
+        if len(builds) >= 8 { break }
+      }
+      return {ok: true, source: "uupdump", officialPage: MS_WIN11_ARM64_PAGE, builds: builds}
+    } catch _ {}
+  }
+  return {
+    ok: false,
+    source: "offline-or-rate-limited",
+    officialPage: MS_WIN11_ARM64_PAGE,
+    builds: [],
+    note: "Download official Windows 11 ARM64 ISO from microsoft.com/software-download/windows11arm64 or provide --iso /path/to/Win11_Arm64.iso"
+  }
+}
+
+fn pull_remote_iso(&reg, url: str, name: str = ""): Object {
+  ensure_home_tree()
+  mut fname = url.split("/")[-1]
+  if name != "" { fname = name }
+  mut clean = fname
+  imut qidx = fname.index_of("?")
+  if qidx >= 0 { clean = fname.slice(0, qidx) }
+  if clean == "" { clean = "windows11-arm64.iso" }
+  imut dst = "{isos_dir()}/{clean}"
+  imut res = lcontainer_os.exec_command("curl -fSL --connect-timeout 15 --max-time 3600 -o \"{dst}\" \"{url}\"")
+  if not get(res, "ok", false) {
+    return {ok: false, error: "Download failed from {url}", output: get(res, "output", "")}
+  }
+  return import_image_into_registry(&reg, dst, clean, false)
+}

@@ -1,0 +1,20 @@
+# Lube Container declarative Windows definition
+FROM win11-arm64-pro
+USER Admin
+WORKDIR C:\workspace
+
+ENV LUBE_CONTAINER=1
+ENV GIT_REDIRECT_STDERR=2>&1
+
+# Forward RDP (3389) and Lube app preview port (8080)
+EXPOSE 3389
+EXPOSE 8080
+
+# Mount local shared directory at Z:\ inside Windows
+VOLUME ./shared:Z:\
+
+# Commands injected into first-logon provisioning inside Windows
+RUN mkdir C:\workspace
+RUN powershell -Command "Write-Output 'Provisioned by Lube Container' | Out-File C:\workspace\READY.txt"
+
+CMD powershell.exe -NoLogo

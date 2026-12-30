@@ -1,0 +1,215 @@
+// main.lube - Entrypoint for Lube Container Desktop GUI, Native Event Loop & CLI Router
+import fs
+import net
+import sys
+import lcontainer_os
+import "state"
+import "menus"
+import "runtime"
+import "cli"
+import "server"
+
+fn resolve_app_dir(): str {
+  imut bdir = sys.env("LCONTAINER_BUNDLE_APP", "")
+  if bdir != "" and fs.exists("{bdir}/ui/index.html") { return bdir }
+  imut cwd = sys.cwd()
+  if fs.exists("{cwd}/ui/index.html") { return cwd }
+  if fs.exists("/Applications/Lube Container.app/Contents/Resources/app/ui/index.html") {
+    return "/Applications/Lube Container.app/Contents/Resources/app"
+  }
+  imut home = sys.env("HOME", "")
+  if home != "" and fs.exists("{home}/Applications/Lube Container.app/Contents/Resources/app/ui/index.html") {
+    return "{home}/Applications/Lube Container.app/Contents/Resources/app"
+  }
+  if home != "" and fs.exists("{home}/.lcontainer/app/ui/index.html") {
+    return "{home}/.lcontainer/app"
+  }
+  return cwd
+}
+
+fn handle_native_events(&app, evs: List) {
+  for ev in evs {
+    if ev.kind == "window_close" {
+      if lcontainer_os.window_count() == 0 and not app.web_only {
+        app.running = false
+      }
+    } else if ev.kind == "open_path" {
+      imut p = str(ev.data)
+      if p != "" and fs.exists(p) {
+        mut reg = app.registry
+        if p.lower().ends_with(".containerfile") or p.split("/")[-1] == "Containerfile" {
+          imut res = container_build_file(&reg, p, "", {})
+          app.registry = reg
+          ws_broadcast(&app, build_state_payload(&app))
+          ws_broadcast(&app, {type: "toast", level: "info", message: "Built container from Containerfile", data: res})
+        } else {
+          imut res = import_image_into_registry(&reg, p, "", true)
+          app.registry = reg
+          ws_broadcast(&app, build_state_payload(&app))
+          ws_broadcast(&app, {type: "toast", level: "info", message: "Imported media: {p}", data: res})
+        }
+        if app.win_id > 0 { lcontainer_os.window_action(app.win_id, "front") }
+      }
+    } else if ev.kind == "menu" {
+      imut cmd = str(ev.data)
+      if cmd == "app.quit" {
+        app.running = false
+      } else if cmd == "ui.reload" {
+        if app.win_id > 0 { lcontainer_os.window_action(app.win_id, "reload") }
+      } else if cmd == "ui.toggle_theme" {
+        mut p = app.prefs
+        if str(get(p, "theme", "obsidian")) == "light" { p["theme"] = "obsidian" } else { p["theme"] = "light" }
+        save_prefs(p)
+        app.prefs = p
+        if app.win_id > 0 {
+          lcontainer_os.window_set_appearance(app.win_id, str(p.theme) != "light")
+        }
+        ws_broadcast(&app, build_state_payload(&app))
+      } else if cmd == "ui.refresh" {
+        ws_broadcast(&app, build_state_payload(&app))
+      } else if cmd == "vm.start_selected" {
+        imut sel = str(get(app.registry, "selectedId", ""))
+        if sel != "" {
+          dispatch_rpc(&app, "container.start", {id: sel, showDisplay: true})
+        }
+      } else if cmd == "vm.stop_selected" {
+        imut sel = str(get(app.registry, "selectedId", ""))
+        if sel != "" { dispatch_rpc(&app, "container.stop", {id: sel, force: false}) }
+      } else if cmd == "vm.open_display" {
+        imut sel = str(get(app.registry, "selectedId", ""))
+        if sel != "" { dispatch_rpc(&app, "container.openDisplay", {id: sel}) }
+      } else if cmd == "vm.snapshot_selected" {
+        imut sel = str(get(app.registry, "selectedId", ""))
+        if sel != "" { dispatch_rpc(&app, "snapshot.create", {id: sel}) }
+      } else if cmd == "help.ms_win11" {
+        lcontainer_os.exec_command("open 'https://www.microsoft.com/en-us/software-download/windows11arm64'")
+      } else {
+        ws_broadcast(&app, {type: "menu_command", command: cmd})
+      }
+    } else if ev.kind == "ipc" {
+      if str(ev.data) == "__lcontainer_reload" and app.win_id > 0 {
+        lcontainer_os.window_action(app.win_id, "reload")
+      }
+    }
+  }
+}
+
+fn bind_ui_server(port: Number): Object {
+  try {
+    imut s = net.tcp_listen(port, "127.0.0.1")
+    return {ok: true, sock: s, port: s.port()}
+  } catch err {
+    return {ok: false, error: str(err)}
+  }
+}
+
+fn run_gui_app(opts: Object): Number {
+  imut app_dir = resolve_app_dir()
+  ensure_home_tree()
+  mut prefs = load_prefs()
+  mut reg = load_registry()
+
+  imut bnd = bind_ui_server(Number(opts.port, 0))
+  if not bnd.ok {
+    print("lcontainer: failed binding HTTP server:", bnd.error)
+    return 1
+  }
+  imut srv = bnd.sock
+  imut port = bnd.port
+
+  mut app = {
+    running: true,
+    app_dir: app_dir,
+    prefs: prefs,
+    registry: reg,
+    server_sock: srv,
+    port: port,
+    clients: [],
+    win_id: 0,
+    web_only: opts.web_only,
+    dev: opts.dev,
+    hot: opts.hot,
+    hot_count: 0,
+    last_hot_check: now(),
+    last_vm_sync: now(),
+    ui_mtimes: scan_ui_mtimes("{app_dir}/ui"),
+    pending_snap_at: 0.0,
+    pending_snap_label: "",
+    snap_seq: 0
+  }
+
+  imut url = "http://127.0.0.1:{port}/"
+  if opts.dev or opts.web_only or opts.hot {
+    print("Lube Container UI server listening on {url}")
+  }
+
+  mut open_gui = not opts.web_only
+  if sys.env("LCONTAINER_HEADLESS", "") == "1" { open_gui = false }
+
+  if open_gui {
+    try {
+      app.win_id = lcontainer_os.window_open(url, "Lube Container", 1420, 860)
+      if app.win_id > 0 {
+        lcontainer_os.menu_set(build_app_menus())
+        lcontainer_os.window_set_appearance(app.win_id, str(get(prefs, "theme", "obsidian")) != "light")
+      }
+    } catch err {
+      if opts.dev { print("GUI window open notice:", err) }
+    }
+  }
+
+  mut snapshot_deadline = 0.0
+  if str(opts.snapshot_png) != "" and app.win_id > 0 {
+    snapshot_deadline = now() + 1.8
+  }
+
+  while app.running {
+    step_server(&app)
+    if opts.hot { poll_hot_reload(&app) }
+
+    mut pump_ms = 0
+    if len(app.clients) == 0 and app.win_id > 0 { pump_ms = 12 }
+    imut evs = lcontainer_os.window_pump(pump_ms)
+    if len(evs) > 0 { handle_native_events(&app, evs) }
+
+    imut t = now()
+    if t - app.last_vm_sync >= 1.25 {
+      app.last_vm_sync = t
+      if len(app.clients) > 0 {
+        ws_broadcast(&app, build_state_payload(&app))
+      }
+    }
+
+    if snapshot_deadline > 0.0 and t >= snapshot_deadline {
+      lcontainer_os.window_snapshot(app.win_id, str(opts.snapshot_png), Number(opts.snapshot_w, 1360))
+      app.running = false
+    }
+
+    sleep(0.008)
+  }
+
+  try { srv.close() } catch _ {}
+  return 0
+}
+
+fn main() {
+  imut raw_args = args
+  imut gui_opts = parse_gui_flags(raw_args)
+  if gui_opts.mode == "help" {
+    print_cli_help()
+    return
+  }
+  if gui_opts.mode == "version" {
+    print("lcontainer {LCONTAINER_VERSION} ({LCONTAINER_COMMIT})")
+    return
+  }
+  if gui_opts.mode == "cli" {
+    imut code = run_cli_subcommand(raw_args)
+    if code != 0 { exit(code) }
+    return
+  }
+  imut code = run_gui_app(gui_opts)
+  if code != 0 { exit(code) }
+}
+
+main()

@@ -1,0 +1,301 @@
+// unattend.lube - Windows 11/10 autounattend.xml, PowerShell Guest Agent & Containerfile Compiler
+import fs
+import lcontainer_os
+import "state"
+
+fn xml_escape(s: str): str {
+  return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+fn generate_autounattend_xml(cfg: Object): str {
+  imut user = xml_escape(str(get(cfg, "username", "Admin")))
+  imut pass = xml_escape(str(get(cfg, "password", "lube")))
+  imut comp = xml_escape(str(get(cfg, "computerName", "LUBE-WIN11")))
+  mut arch = "arm64"
+  if str(get(cfg, "arch", "arm64")) == "x86_64" { arch = "amd64" }
+  imut edition = str(get(cfg, "editionIndex", "1"))
+  imut tz = xml_escape(str(get(cfg, "timezone", "UTC")))
+
+  return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+    "<unattend xmlns=\"urn:schemas-microsoft-com:unattend\" xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\n" +
+    "  <settings pass=\"windowsPE\">\n" +
+    "    <component name=\"Microsoft-Windows-International-Core-WinPE\" processorArchitecture=\"{arch}\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n" +
+    "      <SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage>\n" +
+    "      <InputLocale>0409:00000409</InputLocale>\n" +
+    "      <SystemLocale>en-US</SystemLocale>\n" +
+    "      <UILanguage>en-US</UILanguage>\n" +
+    "      <UserLocale>en-US</UserLocale>\n" +
+    "    </component>\n" +
+    "    <component name=\"Microsoft-Windows-PnpCustomizationsWinPE\" processorArchitecture=\"{arch}\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n" +
+    "      <DriverPaths>\n" +
+    "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"1\"><Path>D:\\virtio</Path></PathAndCredentials>\n" +
+    "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"2\"><Path>E:\\virtio</Path></PathAndCredentials>\n" +
+    "        <PathAndCredentials wcm:action=\"add\" wcm:keyValue=\"3\"><Path>F:\\virtio</Path></PathAndCredentials>\n" +
+    "      </DriverPaths>\n" +
+    "    </component>\n" +
+    "    <component name=\"Microsoft-Windows-Setup\" processorArchitecture=\"{arch}\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n" +
+    "      <RunSynchronous>\n" +
+    "        <RunSynchronousCommand wcm:action=\"add\"><Order>1</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>\n" +
+    "        <RunSynchronousCommand wcm:action=\"add\"><Order>2</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>\n" +
+    "        <RunSynchronousCommand wcm:action=\"add\"><Order>3</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>\n" +
+    "        <RunSynchronousCommand wcm:action=\"add\"><Order>4</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassCPUCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>\n" +
+    "        <RunSynchronousCommand wcm:action=\"add\"><Order>5</Order><Path>reg add HKLM\\SYSTEM\\Setup\\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>\n" +
+    "      </RunSynchronous>\n" +
+    "      <DiskConfiguration>\n" +
+    "        <Disk wcm:action=\"add\">\n" +
+    "          <DiskID>0</DiskID>\n" +
+    "          <WillWipeDisk>true</WillWipeDisk>\n" +
+    "          <CreatePartitions>\n" +
+    "            <CreatePartition wcm:action=\"add\"><Order>1</Order><Type>EFI</Type><Size>260</Size></CreatePartition>\n" +
+    "            <CreatePartition wcm:action=\"add\"><Order>2</Order><Type>MSR</Type><Size>16</Size></CreatePartition>\n" +
+    "            <CreatePartition wcm:action=\"add\"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>\n" +
+    "          </CreatePartitions>\n" +
+    "          <ModifyPartitions>\n" +
+    "            <ModifyPartition wcm:action=\"add\"><Order>1</Order><PartitionID>1</PartitionID><Label>System</Label><Format>FAT32</Format></ModifyPartition>\n" +
+    "            <ModifyPartition wcm:action=\"add\"><Order>2</Order><PartitionID>2</PartitionID></ModifyPartition>\n" +
+    "            <ModifyPartition wcm:action=\"add\"><Order>3</Order><PartitionID>3</PartitionID><Label>Windows</Label><Letter>C</Letter><Format>NTFS</Format></ModifyPartition>\n" +
+    "          </ModifyPartitions>\n" +
+    "        </Disk>\n" +
+    "      </DiskConfiguration>\n" +
+    "      <ImageInstall>\n" +
+    "        <OSImage>\n" +
+    "          <InstallFrom><MetaData wcm:action=\"add\"><Key>/IMAGE/INDEX</Key><Value>{edition}</Value></MetaData></InstallFrom>\n" +
+    "          <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>\n" +
+    "        </OSImage>\n" +
+    "      </ImageInstall>\n" +
+    "      <UserData>\n" +
+    "        <AcceptEula>true</AcceptEula>\n" +
+    "        <FullName>{user}</FullName>\n" +
+    "        <Organization>Lube Container</Organization>\n" +
+    "        <ProductKey><WillShowUI>Never</WillShowUI></ProductKey>\n" +
+    "      </UserData>\n" +
+    "    </component>\n" +
+    "  </settings>\n" +
+    "  <settings pass=\"specialize\">\n" +
+    "    <component name=\"Microsoft-Windows-Shell-Setup\" processorArchitecture=\"{arch}\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n" +
+    "      <ComputerName>{comp}</ComputerName>\n" +
+    "      <TimeZone>{tz}</TimeZone>\n" +
+    "    </component>\n" +
+    "    <component name=\"Microsoft-Windows-Deployment\" processorArchitecture=\"{arch}\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n" +
+    "      <RunSynchronous>\n" +
+    "        <RunSynchronousCommand wcm:action=\"add\"><Order>1</Order><Path>reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>\n" +
+    "      </RunSynchronous>\n" +
+    "    </component>\n" +
+    "  </settings>\n" +
+    "  <settings pass=\"oobeSystem\">\n" +
+    "    <component name=\"Microsoft-Windows-Shell-Setup\" processorArchitecture=\"{arch}\" publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\">\n" +
+    "      <OOBE>\n" +
+    "        <HideEULAPage>true</HideEULAPage>\n" +
+    "        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>\n" +
+    "        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>\n" +
+    "        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>\n" +
+    "        <ProtectYourPC>3</ProtectYourPC>\n" +
+    "      </OOBE>\n" +
+    "      <UserAccounts>\n" +
+    "        <LocalAccounts>\n" +
+    "          <LocalAccount wcm:action=\"add\">\n" +
+    "            <Name>{user}</Name>\n" +
+    "            <DisplayName>{user}</DisplayName>\n" +
+    "            <Group>Administrators</Group>\n" +
+    "            <Password><Value>{pass}</Value><PlainText>true</PlainText></Password>\n" +
+    "          </LocalAccount>\n" +
+    "        </LocalAccounts>\n" +
+    "      </UserAccounts>\n" +
+    "      <AutoLogon>\n" +
+    "        <Enabled>true</Enabled>\n" +
+    "        <Username>{user}</Username>\n" +
+    "        <Password><Value>{pass}</Value><PlainText>true</PlainText></Password>\n" +
+    "        <LogonCount>999</LogonCount>\n" +
+    "      </AutoLogon>\n" +
+    "      <FirstLogonCommands>\n" +
+    "        <SynchronousCommand wcm:action=\"add\">\n" +
+    "          <Order>1</Order>\n" +
+    "          <Description>Install Lube Guest Agent and VirtIO Drivers</Description>\n" +
+    "          <CommandLine>cmd /c \"for %d in (D E F G H) do @if exist %d:\\lube-setup.cmd call %d:\\lube-setup.cmd\"</CommandLine>\n" +
+    "        </SynchronousCommand>\n" +
+    "      </FirstLogonCommands>\n" +
+    "    </component>\n" +
+    "  </settings>\n" +
+    "</unattend>\n"
+}
+
+fn generate_guest_agent_ps1(token: str): str {
+  return "# Lube Container Windows Guest Agent (Port 4779 HTTP REST + PowerShell Bridge)\n" +
+    "$ErrorActionPreference = 'Continue'\n" +
+    "$Token = '{token}'\n" +
+    "$Port = 4779\n" +
+    "try \{ netsh advfirewall firewall add rule name='LubeContainerAgent' dir=in action=allow protocol=TCP localport=$Port | Out-Null } catch \{}\n" +
+    "$Listener = New-Object System.Net.HttpListener\n" +
+    "$Listener.Prefixes.Add(\"http://+:$Port/\")\n" +
+    "$Listener.Start()\n" +
+    "while ($Listener.IsListening) \{\n" +
+    "  $Ctx = $Listener.GetContext()\n" +
+    "  $Req = $Ctx.Request\n" +
+    "  $Res = $Ctx.Response\n" +
+    "  try \{\n" +
+    "    $hdrTok = $Req.Headers['X-Lube-Token']\n" +
+    "    if ($Token -ne '' -and $hdrTok -ne $Token -and $Req.Url.AbsolutePath -ne '/ping') \{\n" +
+    "      $Res.StatusCode = 401\n" +
+    "      $bytes = [System.Text.Encoding]::UTF8.GetBytes('\{\"ok\":false,\"error\":\"Unauthorized\"}')\n" +
+    "      $Res.OutputStream.Write($bytes, 0, $bytes.Length)\n" +
+    "      $Res.Close()\n" +
+    "      continue\n" +
+    "    }\n" +
+    "    $sr = New-Object System.IO.StreamReader($Req.InputStream)\n" +
+    "    $raw = $sr.ReadToEnd()\n" +
+    "    $body = if ($raw) \{ $raw | ConvertFrom-Json } else \{ @\{} }\n" +
+    "    $path = $Req.Url.AbsolutePath\n" +
+    "    $outObj = @\{ ok = $true }\n" +
+    "    if ($path -eq '/ping' -or $path -eq '/health') \{\n" +
+    "      $os = Get-CimInstance Win32_OperatingSystem\n" +
+    "      $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average\n" +
+    "      $outObj = @\{\n" +
+    "        ok = $true; hostname = $env:COMPUTERNAME; os = $os.Caption; build = $os.BuildNumber;\n" +
+    "        arch = $env:PROCESSOR_ARCHITECTURE; cpuLoad = $cpu;\n" +
+    "        freeMemMB = [math]::Round($os.FreePhysicalMemory / 1024, 1);\n" +
+    "        totalMemMB = [math]::Round($os.TotalVisibleMemorySize / 1024, 1);\n" +
+    "        user = $env:USERNAME; zDrive = (Test-Path 'Z:\\')\n" +
+    "      }\n" +
+    "    } elseif ($path -eq '/exec') \{\n" +
+    "      $cmdText = [string]$body.cmd\n" +
+    "      $t0 = Get-Date\n" +
+    "      $sb = [scriptblock]::Create($cmdText)\n" +
+    "      $stdOut = (& $sb 2>&1 | Out-String)\n" +
+    "      $ms = ((Get-Date) - $t0).TotalMilliseconds\n" +
+    "      $outObj = @\{ ok = ($LASTEXITCODE -eq 0 -or $null -eq $LASTEXITCODE); exitCode = ([int]($LASTEXITCODE)); output = $stdOut; elapsedMs = [math]::Round($ms, 2) }\n" +
+    "    } elseif ($path -eq '/launch') \{\n" +
+    "      $app = [string]$body.app\n" +
+    "      $args = [string]$body.args\n" +
+    "      if ($args) \{ Start-Process -FilePath $app -ArgumentList $args } else \{ Start-Process -FilePath $app }\n" +
+    "      $outObj = @\{ ok = $true; launched = $app }\n" +
+    "    } elseif ($path -eq '/apps') \{\n" +
+    "      $apps = @('notepad.exe','powershell.exe','cmd.exe','explorer.exe','calc.exe','mspaint.exe','wt.exe')\n" +
+    "      $outObj = @\{ ok = $true; apps = $apps }\n" +
+    "    } elseif ($path -eq '/cp/write') \{\n" +
+    "      $dst = [string]$body.dst\n" +
+    "      $dir = Split-Path -Parent $dst\n" +
+    "      if ($dir -and -not (Test-Path $dir)) \{ New-Item -ItemType Directory -Force -Path $dir | Out-Null }\n" +
+    "      [System.IO.File]::WriteAllBytes($dst, [System.Convert]::FromBase64String([string]$body.b64))\n" +
+    "      $outObj = @\{ ok = $true; dst = $dst }\n" +
+    "    } elseif ($path -eq '/cp/read') \{\n" +
+    "      $src = [string]$body.src\n" +
+    "      $b64 = [System.Convert]::ToBase64String([System.IO.File]::ReadAllBytes($src))\n" +
+    "      $outObj = @\{ ok = $true; src = $src; b64 = $b64 }\n" +
+    "    } elseif ($path -eq '/shutdown') \{\n" +
+    "      $outObj = @\{ ok = $true; stopping = $true }\n" +
+    "      Start-Job \{ Start-Sleep -Milliseconds 300; Stop-Computer -Force } | Out-Null\n" +
+    "    }\n" +
+    "    $json = ($outObj | ConvertTo-Json -Depth 6 -Compress)\n" +
+    "    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)\n" +
+    "    $Res.ContentType = 'application/json'\n" +
+    "    $Res.StatusCode = 200\n" +
+    "    $Res.OutputStream.Write($bytes, 0, $bytes.Length)\n" +
+    "  } catch \{\n" +
+    "    $err = (@\{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress)\n" +
+    "    $eb = [System.Text.Encoding]::UTF8.GetBytes($err)\n" +
+    "    $Res.StatusCode = 500\n" +
+    "    $Res.OutputStream.Write($eb, 0, $eb.Length)\n" +
+    "  } finally \{\n" +
+    "    $Res.Close()\n" +
+    "  }\n" +
+    "}\n"
+}
+
+fn generate_setup_cmd(cfg: Object, extra_runs: List, extra_envs: Object): str {
+  mut script = "@echo off\r\n" +
+    "mkdir C:\\ProgramData\\LubeContainer 2>NUL\r\n" +
+    "copy /Y \"%~dp0lube-guest-agent.ps1\" C:\\ProgramData\\LubeContainer\\lube-guest-agent.ps1 >NUL\r\n" +
+    "if exist \"%~dp0virtio\" (\r\n" +
+    "  pnputil /add-driver \"%~dp0virtio\\*.inf\" /subdirs /install >NUL 2>&1\r\n" +
+    ")\r\n" +
+    "netsh advfirewall firewall add rule name=\"LubeAgent4779\" dir=in action=allow protocol=TCP localport=4779 >NUL 2>&1\r\n" +
+    "netsh advfirewall firewall add rule name=\"RDP3389\" dir=in action=allow protocol=TCP localport=3389 >NUL 2>&1\r\n" +
+    "reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\" /v fDenyTSConnections /t REG_DWORD /d 0 /f >NUL 2>&1\r\n" +
+    "powercfg /change standby-timeout-ac 0 >NUL 2>&1\r\n" +
+    "powercfg /change monitor-timeout-ac 0 >NUL 2>&1\r\n" +
+    "schtasks /create /tn \"LubeGuestAgent\" /tr \"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\\ProgramData\\LubeContainer\\lube-guest-agent.ps1\" /sc ONLOGON /rl HIGHEST /f >NUL 2>&1\r\n" +
+    "start \"\" /B powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\\ProgramData\\LubeContainer\\lube-guest-agent.ps1\r\n"
+
+  for k, v in extra_envs {
+    script = script + "setx {k} \"{v}\" /M >NUL 2>&1\r\n"
+  }
+  if get(cfg, "shareHostPath", "") != "" {
+    script = script + "rem VirtIO-FS lube-share will appear as Z:\\ once WinFsp + viofs services initialize\r\n"
+  }
+  for r in extra_runs {
+    script = script + "{r}\r\n"
+  }
+  if str(get(cfg, "cmd", "")) != "" {
+    script = script + str(get(cfg, "cmd", "")) + "\r\n"
+  }
+  return script
+}
+
+fn parse_containerfile(raw_text: str): Object {
+  mut spec = {
+    from: "win11-arm64-pro",
+    env: {},
+    runs: str[],
+    copies: [],
+    ports: [],
+    volumes: [],
+    labels: {},
+    workdir: "C:\\app",
+    user: "Admin",
+    cmd: ""
+  }
+  imut lines = raw_text.replace("\r\n", "\n").split("\n")
+  mut accum = ""
+  for raw_line in lines {
+    imut trimmed = raw_line.trim()
+    if trimmed == "" or trimmed.starts_with("#") { continue }
+    if trimmed.ends_with("\\") {
+      accum = accum + trimmed.slice(0, len(trimmed) - 1) + " "
+      continue
+    }
+    imut line = (accum + trimmed).trim()
+    accum = ""
+    imut sp = line.index_of(" ")
+    if sp < 0 { continue }
+    imut op = line.slice(0, sp).upper()
+    imut rest = line.slice(sp + 1).trim()
+    if op == "FROM" {
+      spec["from"] = rest
+    } else if op == "WORK_DIR" or op == "WORKDIR" {
+      spec["workdir"] = rest
+    } else if op == "USER" {
+      spec["user"] = rest
+    } else if op == "CMD" {
+      spec["cmd"] = rest
+    } else if op == "RUN" {
+      spec.runs.push(rest)
+    } else if op == "EXPOSE" {
+      for tok in rest.split(" ") {
+        imut pnum = Number(tok.split("/")[0], 0)
+        if pnum > 0 and pnum <= 65535 {
+          spec.ports.push({host: pnum, guest: pnum, proto: "tcp"})
+        }
+      }
+    } else if op == "VOLUME" {
+      imut parts = rest.split(":")
+      if len(parts) >= 2 {
+        spec.volumes.push({host: parts[0], guest: parts[1]})
+      } else {
+        spec.volumes.push({host: rest, guest: "Z:\\"})
+      }
+    } else if op == "COPY" {
+      imut parts = rest.split(" ")
+      if len(parts) >= 2 {
+        spec.copies.push({src: parts[0], dst: parts[1]})
+      }
+    } else if op == "ENV" or op == "LABEL" {
+      imut eq = rest.index_of("=")
+      if eq > 0 {
+        imut k = rest.slice(0, eq).trim()
+        imut v = rest.slice(eq + 1).trim().replace("\"", "")
+        if op == "ENV" { spec.env[k] = v } else { spec.labels[k] = v }
+      }
+    }
+  }
+  return spec
+}

@@ -1,0 +1,212 @@
+name: CI & Multi-Platform Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies & build Lube toolchain
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q zlib1g-dev
+          git clone --depth 1 https://github.com/lubelang/lube.git "$RUNNER_TEMP/lube"
+          make -C "$RUNNER_TEMP/lube" -j4
+      - name: Build Lube Container & run E2E suite
+        run: |
+          make LUBE_DIR="$RUNNER_TEMP/lube" all test
+          LUBE_PLUGINS=plugins ./lcontainer --version
+          LUBE_PLUGINS=plugins ./lcontainer status
+      - name: Package Linux (${{ matrix.arch }}) archive
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          case "$VER" in [0-9]*) ;; *) VER="0.1.0" ;; esac
+          PKG="lcontainer-${VER}-linux-${{ matrix.arch }}"
+          strip lcontainer plugins/*.so || true
+          mkdir -p "stage/${PKG}/plugins"
+          cp -f lcontainer README.md LICENSE "stage/${PKG}/"
+          cp -f plugins/*.so "stage/${PKG}/plugins/"
+          cp -R ui resources examples "stage/${PKG}/"
+          tar -C stage -czf "${PKG}.tar.gz" "${PKG}"
+          mkdir -p artifacts && mv "${PKG}.tar.gz" artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcontainer-linux-${{ matrix.arch }}
+          path: artifacts/*.tar.gz
+
+  macos:
+    name: macOS (arm64, x86_64 & Universal .dmg)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Universal Lube toolchain (arm64 + x86_64)
+        run: |
+          git clone --depth 1 https://github.com/lubelang/lube.git "$RUNNER_TEMP/lube"
+          CFLAGS="-O3 -arch arm64 -arch x86_64" LDFLAGS="-arch arm64 -arch x86_64" make -C "$RUNNER_TEMP/lube" -j4
+      - name: Build, test & package arm64, x86_64, and Universal macOS bundles
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          case "$VER" in [0-9]*) ;; *) VER="0.1.0" ;; esac
+          mkdir -p artifacts
+          thin_macho() {
+            if lipo -archs "$2" 2>/dev/null | grep -q " "; then
+              lipo -thin "$1" "$2" -output "$3"
+            else
+              cp -f "$2" "$3"
+            fi
+            codesign --force --sign - "$3" 2>/dev/null || true
+          }
+
+          # 1. Universal (arm64 + x86_64) build + E2E test + entitled .app/.dmg & tarball
+          make clean
+          LUBE_NATIVE_CFLAGS="-arch arm64 -arch x86_64" \
+            make LUBE_DIR="$RUNNER_TEMP/lube" VERSION="$VER" all test app
+          lipo -info lcontainer plugins/lcontainer_os.dylib
+          codesign --verify --deep --strict "/Applications/Lube Container.app"
+
+          mkdir -p dmg_univ
+          cp -R "/Applications/Lube Container.app" dmg_univ/
+          ln -s /Applications dmg_univ/Applications
+          hdiutil create -volname "Lube Container" -srcfolder dmg_univ -ov -format UDZO "artifacts/LubeContainer-${VER}-macos-universal.dmg" >/dev/null
+
+          PKGU="lcontainer-${VER}-macos-universal"
+          mkdir -p "stage/${PKGU}/plugins"
+          cp -f lcontainer README.md LICENSE "stage/${PKGU}/"
+          cp -f plugins/*.dylib "stage/${PKGU}/plugins/"
+          cp -R ui resources examples "stage/${PKGU}/"
+          tar -C stage -czf "artifacts/${PKGU}.tar.gz" "${PKGU}"
+
+          # 2. Apple Silicon (arm64) thinned .dmg & CLI tarball
+          PKGA="lcontainer-${VER}-macos-arm64"
+          mkdir -p "stage/${PKGA}/plugins" dmg_arm
+          cp -f README.md LICENSE "stage/${PKGA}/"
+          cp -R ui resources examples "stage/${PKGA}/"
+          thin_macho arm64 lcontainer "stage/${PKGA}/lcontainer"
+          chmod +x "stage/${PKGA}/lcontainer"
+          codesign --force --sign - --entitlements resources/entitlements.plist "stage/${PKGA}/lcontainer"
+          for f in plugins/*.dylib; do thin_macho arm64 "$f" "stage/${PKGA}/plugins/$(basename "$f")"; done
+          tar -C stage -czf "artifacts/${PKGA}.tar.gz" "${PKGA}"
+
+          cp -R "/Applications/Lube Container.app" "dmg_arm/Lube Container.app"
+          thin_macho arm64 lcontainer "dmg_arm/Lube Container.app/Contents/MacOS/LubeContainer"
+          for f in "dmg_arm/Lube Container.app/Contents/lib/lube/plugins/"*.dylib; do thin_macho arm64 "$f" "$f"; done
+          codesign --force --deep --sign - --entitlements resources/entitlements.plist --identifier dev.lube.container "dmg_arm/Lube Container.app"
+          ln -s /Applications dmg_arm/Applications
+          hdiutil create -volname "Lube Container" -srcfolder dmg_arm -ov -format UDZO "artifacts/LubeContainer-${VER}-macos-arm64.dmg" >/dev/null
+
+          # 3. Intel (x86_64) thinned CLI & plugin tarball
+          PKGX="lcontainer-${VER}-macos-x86_64"
+          mkdir -p "stage/${PKGX}/plugins"
+          cp -f README.md LICENSE "stage/${PKGX}/"
+          cp -R ui resources examples "stage/${PKGX}/"
+          thin_macho x86_64 lcontainer "stage/${PKGX}/lcontainer"
+          chmod +x "stage/${PKGX}/lcontainer"
+          codesign --force --sign - --entitlements resources/entitlements.plist "stage/${PKGX}/lcontainer"
+          for f in plugins/*.dylib; do thin_macho x86_64 "$f" "stage/${PKGX}/plugins/$(basename "$f")"; done
+          lipo -info "stage/${PKGX}/lcontainer" "stage/${PKGX}/plugins/lcontainer_os.dylib"
+          tar -C stage -czf "artifacts/${PKGX}.tar.gz" "${PKGX}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcontainer-macos
+          path: artifacts/*
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: make zip git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-libsystre
+      - name: Build Lube toolchain & Lube Container on Windows
+        run: |
+          export PATH="/ucrt64/bin:$PATH"
+          mkdir -p "/$(pwd | cut -d/ -f2)/tmp" /c/tmp
+          LUBE_TMP="/tmp/lube-win"
+          rm -rf "$LUBE_TMP"
+          git clone --depth 1 https://github.com/lubelang/lube.git "$LUBE_TMP"
+          LDFLAGS="-static -s" make -C "$LUBE_TMP" -j4
+          LUBE_WIN="$(cygpath -m "$LUBE_TMP")"
+          WIN_BIN="$(cygpath -m /ucrt64/bin)"
+          export CC="${WIN_BIN}/gcc.exe -B${WIN_BIN}"
+          LUBE_NATIVE_CFLAGS="-static-libgcc" make LUBE_DIR="$LUBE_WIN" CC="$CC" all
+          for dll in $(ldd lcontainer.exe plugins/*.dll | awk '/\/ucrt64\/bin\// {print $3}' | sort -u); do
+            cp -f "$dll" ./
+            cp -f "$dll" plugins/
+          done
+          LUBE_PLUGINS=plugins ./lcontainer.exe --version
+          LUBE_PLUGINS=plugins ./lcontainer.exe status
+          make test LUBE_DIR="$LUBE_WIN" CC="$CC"
+      - name: Package Windows (x86_64) zip
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          case "$VER" in [0-9]*) ;; *) VER="0.1.0" ;; esac
+          PKG="lcontainer-${VER}-windows-x86_64"
+          strip lcontainer.exe plugins/*.dll || true
+          mkdir -p "stage/${PKG}/plugins"
+          cp -f lcontainer.exe README.md LICENSE "stage/${PKG}/"
+          for f in *.dll; do [ -f "$f" ] && cp -f "$f" "stage/${PKG}/"; done
+          cp -f plugins/*.dll "stage/${PKG}/plugins/"
+          cp -R ui resources examples "stage/${PKG}/"
+          mkdir -p artifacts
+          (cd stage && zip -qr "../artifacts/${PKG}.zip" "${PKG}")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcontainer-windows-x86_64
+          path: artifacts/*.zip
+
+  release:
+    name: Publish Multi-Platform Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt & Deploy GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release_assets
+          rm -f SHA256SUMS.txt
+          shasum -a 256 * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber *
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "Lube Container (lcontainer) ${GITHUB_REF_NAME}" --generate-notes *
+          fi

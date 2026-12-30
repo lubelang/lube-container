@@ -1,0 +1,73 @@
+// menus.lube - Native macOS AppKit Menubar Structure for Lube Container
+fn build_app_menus(): List {
+  return [
+    {
+      title: "Lube Container",
+      items: [
+        {label: "About Lube Container", command: "app.about"},
+        {type: "separator"},
+        {label: "Preferences...", command: "ui.settings", key: ",", mods: ["cmd"]},
+        {type: "separator"},
+        {label: "Hide Lube Container", selector: "hide:", key: "h", mods: ["cmd"]},
+        {label: "Quit Lube Container", command: "app.quit", key: "q", mods: ["cmd"]}
+      ]
+    },
+    {
+      title: "Container",
+      items: [
+        {label: "New Windows Container...", command: "ui.new_container", key: "n", mods: ["cmd"]},
+        {label: "Build from Containerfile...", command: "ui.build_containerfile", key: "b", mods: ["cmd", "shift"]},
+        {label: "Import Windows ISO / VHDX...", command: "ui.import_media", key: "i", mods: ["cmd"]},
+        {type: "separator"},
+        {label: "Start Selected", command: "vm.start_selected", key: "r", mods: ["cmd"]},
+        {label: "Stop Selected", command: "vm.stop_selected", key: ".", mods: ["cmd"]},
+        {label: "Open Live Windows Display", command: "vm.open_display", key: "d", mods: ["cmd"]},
+        {type: "separator"},
+        {label: "Instant APFS CoW Snapshot", command: "vm.snapshot_selected", key: "s", mods: ["cmd", "shift"]},
+        {label: "Refresh Status", command: "ui.refresh", key: "r", mods: ["cmd", "shift"]}
+      ]
+    },
+    {
+      title: "Edit",
+      items: [
+        {label: "Undo", selector: "undo:", key: "z", mods: ["cmd"]},
+        {label: "Redo", selector: "redo:", key: "z", mods: ["cmd", "shift"]},
+        {type: "separator"},
+        {label: "Cut", selector: "cut:", key: "x", mods: ["cmd"]},
+        {label: "Copy", selector: "copy:", key: "c", mods: ["cmd"]},
+        {label: "Paste", selector: "paste:", key: "v", mods: ["cmd"]},
+        {label: "Select All", selector: "selectAll:", key: "a", mods: ["cmd"]}
+      ]
+    },
+    {
+      title: "View",
+      items: [
+        {label: "Containers", command: "ui.tab.containers", key: "1", mods: ["cmd"]},
+        {label: "Images & ISO Studio", command: "ui.tab.images", key: "2", mods: ["cmd"]},
+        {label: "Live Display & Console", command: "ui.tab.console", key: "3", mods: ["cmd"]},
+        {label: "Guest Terminal & Apps", command: "ui.tab.exec", key: "4", mods: ["cmd"]},
+        {label: "Containerfile Studio", command: "ui.tab.builder", key: "5", mods: ["cmd"]},
+        {type: "separator"},
+        {label: "Toggle Dark / Light Theme", command: "ui.toggle_theme", key: "t", mods: ["cmd", "shift"]},
+        {label: "Reload UI", command: "ui.reload", key: "r", mods: ["cmd", "opt"]},
+        {label: "Enter Full Screen", selector: "toggleFullScreen:", key: "f", mods: ["ctrl", "cmd"]}
+      ]
+    },
+    {
+      title: "Window",
+      items: [
+        {label: "Minimize", selector: "performMiniaturize:", key: "m", mods: ["cmd"]},
+        {label: "Zoom", selector: "performZoom:"},
+        {type: "separator"},
+        {label: "Bring All to Front", selector: "arrangeInFront:"}
+      ]
+    },
+    {
+      title: "Help",
+      items: [
+        {label: "Lube Container Documentation", command: "help.docs"},
+        {label: "Download Windows 11 ARM64 Page", command: "help.ms_win11"}
+      ]
+    }
+  ]
+}

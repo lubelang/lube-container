@@ -1,0 +1,219 @@
+// run_e2e_tests.lube - Comprehensive E2E Suite for Lube Container (Disks, ISOs, CoW, PF, Containerfile, Live VZ UEFI Boot)
+import fs
+import net
+import sys
+import lcontainer_os
+import "../src/state"
+import "../src/unattend"
+import "../src/iso_manager"
+import "../src/runtime"
+import "../src/server"
+
+mut PASS = 0
+mut FAIL = 0
+
+fn assert_true(cond: Bool, label: str) {
+  if cond {
+    PASS += 1
+    print("  [PASS] {label}")
+  } else {
+    FAIL += 1
+    print("  [FAIL] {label}")
+  }
+}
+
+print("== Lube Container E2E Test Suite ==")
+
+imut tmp_home = "{sys.cwd()}/tests/.tmp_e2e_home"
+rm_rf(tmp_home)
+sys.set_env("LCONTAINER_HOME", tmp_home)
+ensure_home_tree()
+
+// 1. Host & Hypervisor Capabilities
+print("[1] Host & Hypervisor Capabilities")
+imut hi = lcontainer_os.host_info(tmp_home)
+imut caps = lcontainer_os.vm_caps()
+assert_true(get(hi, "cpus", 0) >= 1, "host_info() reports >= 1 CPU")
+assert_true(get(hi, "memoryBytes", 0) > 0, "host_info() reports positive memoryBytes")
+assert_true(str(get(caps, "backend", "")) != "", "vm_caps() reports hypervisor backend: {caps.backend}")
+
+// 2. Virtual Disk Creation & Inspection (RAW sparse, VHDX 1.0, VHD)
+print("[2] Virtual Disk Engines (RAW Sparse, VHDX 1.0, VHD Fixed, Resize)")
+imut raw_p = "{tmp_home}/disk_test.img"
+imut r_raw = lcontainer_os.disk_create(raw_p, 2, "raw")
+assert_true(get(r_raw, "ok", false), "disk_create RAW 2GB succeeded")
+assert_true(get(r_raw, "virtualBytes", 0) == 2147483648, "RAW virtualBytes == 2 GiB")
+assert_true(get(r_raw, "physicalBytes", 9999999) < 1048576, "RAW disk is genuinely sparse (< 1 MiB physical)")
+
+imut r_res = lcontainer_os.disk_resize(raw_p, 4)
+assert_true(get(r_res, "ok", false) and get(r_res, "virtualBytes", 0) == 4294967296, "disk_resize expanded RAW disk to 4 GiB")
+
+imut vhdx_p = "{tmp_home}/disk_test.vhdx"
+imut r_vhdx = lcontainer_os.disk_create(vhdx_p, 1, "vhdx")
+assert_true(get(r_vhdx, "ok", false), "disk_create VHDX 1GB succeeded")
+imut i_vhdx = lcontainer_os.disk_inspect(vhdx_p)
+assert_true(str(get(i_vhdx, "format", "")) == "vhdx", "disk_inspect identifies VHDX 1.0 header")
+
+imut vhd_p = "{tmp_home}/disk_test.vhd"
+imut r_vhd = lcontainer_os.disk_create(vhd_p, 0.01, "vhd")
+assert_true(get(r_vhd, "ok", false), "disk_create VHD 10MB succeeded")
+imut i_vhd = lcontainer_os.disk_inspect(vhd_p)
+assert_true(str(get(i_vhd, "format", "")) == "vhd", "disk_inspect identifies VHD 'conectix' footer")
+
+// 3. Zero-Copy APFS CoW / Sparse Cloning
+print("[3] Zero-Copy CoW Disk Clone")
+imut clone_p = "{tmp_home}/disk_clone.img"
+imut r_cl = lcontainer_os.disk_clone(raw_p, clone_p)
+imut cl_method = str(get(r_cl, "method", "?"))
+imut cl_ms = get(r_cl, "elapsedMs", 0)
+assert_true(get(r_cl, "ok", false) and fs.exists(clone_p), "disk_clone succeeded ({cl_method} in {cl_ms} ms)")
+if str(get(hi, "os", "")) == "macos" {
+  assert_true(str(get(r_cl, "method", "")) == "apfs-clonefile" or str(get(r_cl, "method", "")) == "sparse-copy", "macOS clone method verified")
+}
+
+// 4. Windows Container Lifecycle, Provisioning ISO (ISO9660+Joliet), Snapshots & Clone
+print("[4] Windows Container Creation, Provisioning ISO & CoW Snapshots")
+mut reg = load_registry()
+imut cr = container_create(&reg, {
+  name: "win11-e2e",
+  preset: "win11-arm64-pro",
+  cpus: 2,
+  memMB: 2048,
+  diskGB: 8,
+  diskFormat: "raw",
+  username: "E2EAdmin",
+  password: "LubeTest!123",
+  ports: [{host: 13389, guest: 3389, proto: "tcp"}]
+})
+assert_true(get(cr, "ok", false), "container_create('win11-e2e') succeeded")
+imut ct_id = str(cr.container.id)
+imut prov_iso = str(cr.container.provisionIsoPath)
+assert_true(fs.exists(prov_iso), "provision.iso created on disk")
+
+imut iso_meta = inspect_media(prov_iso)
+assert_true(str(get(iso_meta, "format", "")) == "iso9660", "iso_inspect identifies ISO-9660 + Joliet image")
+assert_true(get(iso_meta, "hasAutounattend", false), "provision.iso contains autounattend.xml")
+imut uxml = generate_autounattend_xml(cr.container)
+assert_true(uxml.index_of("BypassTPMCheck") >= 0 and uxml.index_of("BypassNRO") >= 0, "autounattend.xml injects LabConfig & BypassNRO")
+imut ps1 = generate_guest_agent_ps1(str(cr.container.agentToken))
+assert_true(ps1.index_of("4779") >= 0 and ps1.index_of("System.Net.HttpListener") >= 0, "lube-guest-agent.ps1 embeds authenticated HTTP RPC server")
+
+imut snap_r = container_snapshot_create(&reg, "win11-e2e", "clean-base")
+assert_true(get(snap_r, "ok", false), "container_snapshot_create() created CoW snapshot")
+imut rest_r = container_snapshot_restore(&reg, "win11-e2e", "clean-base")
+assert_true(get(rest_r, "ok", false), "container_snapshot_restore() restored disk via CoW")
+imut ct_cl_r = container_clone(&reg, ct_id, "win11-e2e-clone")
+assert_true(get(ct_cl_r, "ok", false), "container_clone() cloned Windows container")
+imut rm_cl = container_remove(&reg, "win11-e2e-clone", true)
+assert_true(get(rm_cl, "ok", false), "container_remove() cleaned up cloned container")
+
+// 5. Declarative Containerfile Compiler
+print("[5] Containerfile Compiler")
+imut cf_path = "{tmp_home}/Containerfile"
+write_file(cf_path, "FROM win11-arm64-ltsc\nUSER Runner\nENV CI=true\nEXPOSE 8080\nRUN winget install Git.Git\nCMD powershell.exe\n")
+imut cf_r = container_build_file(&reg, cf_path, "win-cf-box", {diskGB: 2})
+assert_true(get(cf_r, "ok", false), "container_build_file() compiled Containerfile into provision.iso")
+assert_true(str(cf_r.container.preset) == "win11-arm64-ltsc" and str(cf_r.container.username) == "Runner", "Containerfile FROM and USER applied")
+imut setup_str = generate_setup_cmd(cf_r.container, get(cf_r.container, "runs", []), get(cf_r.container, "env", {}))
+assert_true(setup_str.index_of("setx CI \"true\"") >= 0 and setup_str.index_of("winget install Git.Git") >= 0, "Containerfile ENV and RUN compiled into lube-setup.cmd")
+
+// 6. Multithreaded C99 TCP Port-Forwarder Loopback Transfer
+print("[6] Multithreaded TCP Port-Forwarder Proxy")
+imut echo_srv = net.tcp_listen(0, "127.0.0.1")
+imut echo_port = echo_srv.port()
+imut pf_r = lcontainer_os.pf_start(0, "127.0.0.1", echo_port, "e2e-loopback")
+imut pf_hp = get(pf_r, "hostPort", 0)
+assert_true(get(pf_r, "ok", false) and pf_hp > 0, "pf_start() bound ephemeral port {pf_hp}")
+imut pf_port = Number(get(pf_r, "hostPort", 0), 0)
+imut cli_sock = net.tcp_connect("127.0.0.1", pf_port, 2.0)
+cli_sock.send("LUBE-WINDOWS-PF-HELLO")
+mut accepted = []
+mut t_wait = 0
+while t_wait < 40 and len(accepted) == 0 {
+  accepted = echo_srv.accept()
+  if len(accepted) == 0 { sleep(0.01) }
+  t_wait += 1
+}
+assert_true(len(accepted) == 1, "Port forwarder connected through to target backend")
+if len(accepted) == 1 {
+  imut peer = accepted[0]
+  imut got_in = peer.receive(1.5).decode()
+  assert_true(got_in == "LUBE-WINDOWS-PF-HELLO", "Target received exact forwarded bytes")
+  peer.send("PONG:" + got_in)
+  imut got_back = cli_sock.receive(1.5).decode()
+  assert_true(got_back == "PONG:LUBE-WINDOWS-PF-HELLO", "Client received exact proxied response")
+  peer.close()
+}
+cli_sock.close()
+echo_srv.close()
+assert_true(lcontainer_os.pf_stop(Number(pf_r.id, 0)), "pf_stop() cleanly tore down forwarder")
+
+// 7. GPT + FAT32 ESP + Live Apple Silicon VZVirtualMachine ARM64 PE32+ Boot Test
+print("[7] GPT + FAT32 EFI System Partition & Live Hypervisor Hardware Boot")
+imut uefi_r = container_create(&reg, {
+  name: "uefi-e2e",
+  preset: "uefi-arm64-test",
+  cpus: 2,
+  memMB: 512,
+  graphics: false,
+  audio: false,
+  spiceClipboard: false,
+  testUefi: true
+})
+assert_true(get(uefi_r, "ok", false), "Created bare-metal UEFI test container")
+imut esp_info = lcontainer_os.disk_inspect(str(uefi_r.container.diskPath))
+assert_true(str(get(esp_info, "format", "")) == "gpt-raw" and len(get(esp_info, "partitions", [])) >= 1, "disk_inspect verifies GPT EFI System Partition (gpt-raw)")
+
+if get(caps, "supported", false) and str(get(hi, "os", "")) == "macos" {
+  print("  -> Booting real ARM64 PE32+ UEFI guest inside Apple Virtualization.framework...")
+  imut st_res = container_start(&reg, "uefi-e2e", false)
+  assert_true(get(st_res, "ok", false), "vz_darwin_start() booted real Apple VZVirtualMachine")
+  mut done_clean = false
+  mut last_err = ""
+  mut steps = 0
+  while steps < 150 {
+    lcontainer_os.window_pump(0)
+    imut st = lcontainer_os.vm_status(str(uefi_r.container.id))
+    last_err = str(get(st, "lastError", ""))
+    if not get(st, "found", false) or str(get(st, "state", "")) == "stopped" {
+      done_clean = (last_err == "")
+      break
+    }
+    sleep(0.04)
+    steps += 1
+  }
+  assert_true(done_clean, "ARM64 PE32+ UEFI guest executed ResetSystem(Shutdown) cleanly (err='{last_err}')")
+} else {
+  print("  -> Skipping live VZ boot (hypervisor unsupported on this CI runner)")
+}
+
+// 8. Native Compiled CLI Binary Checks (`./lcontainer`)
+print("[8] Native Binary CLI & RPC Router Verification")
+mut bin_path = "./lcontainer"
+if str(get(hi, "os", "")) == "windows" { bin_path = ".\\lcontainer.exe" }
+if fs.exists("lcontainer") or fs.exists("lcontainer.exe") {
+  imut cli_v = lcontainer_os.exec_command("{bin_path} --version")
+  assert_true(get(cli_v, "ok", false) and str(get(cli_v, "output", "")).index_of("0.1.0") >= 0, "Compiled {bin_path} --version outputs 0.1.0")
+  imut cli_ps = lcontainer_os.exec_command("{bin_path} ps")
+  assert_true(get(cli_ps, "ok", false) and str(get(cli_ps, "output", "")).index_of("win11-e2e") >= 0, "Compiled {bin_path} ps lists created containers")
+}
+mut mock_app = {
+  app_dir: sys.cwd(),
+  prefs: load_prefs(),
+  registry: reg,
+  clients: [],
+  win_id: 0,
+  hot_count: 0
+}
+imut rpc_st = dispatch_rpc(&mock_app, "state.get", {})
+assert_true(len(get(rpc_st, "containers", [])) >= 2 and len(get(rpc_st, "presets", [])) == 5, "dispatch_rpc('state.get') returns live containers & presets")
+imut rpc_ua = dispatch_rpc(&mock_app, "container.previewUnattend", {id: ct_id})
+assert_true(get(rpc_ua, "ok", false) and str(get(rpc_ua, "autounattendXml", "")).index_of("<unattend") >= 0, "dispatch_rpc('container.previewUnattend') generates XML & Agent PS1")
+assert_true(fs.exists("ui/index.html") and fs.exists("ui/styles.css") and fs.exists("ui/app.js"), "Desktop UI assets (index.html, styles.css, app.js) present")
+
+// Clean up temporary E2E home directory
+rm_rf(tmp_home)
+
+print("")
+print("== Summary: {PASS} passed, {FAIL} failed ==")
+if FAIL > 0 { exit(1) }

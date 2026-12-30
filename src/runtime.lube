@@ -1,0 +1,618 @@
+// runtime.lube - Cross-Platform Container Lifecycle, CoW Snapshots, Port Forwarding & Guest Agent RPC
+import fs
+import net
+import sys
+import lcontainer_os
+import "state"
+import "unattend"
+import "iso_manager"
+
+imut B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn encode_base64_bytes(data: Bytes): str {
+  imut n = len(data)
+  mut out = ""
+  mut i = 0
+  while i < n {
+    imut b0 = data[i]
+    mut b1 = 0
+    mut b2 = 0
+    mut have1 = false
+    mut have2 = false
+    if i + 1 < n { b1 = data[i + 1]; have1 = true }
+    if i + 2 < n { b2 = data[i + 2]; have2 = true }
+    imut trip = (b0 * 65536) + (b1 * 256) + b2
+    out = out + B64_ALPHABET[int(floor(trip / 262144)) % 64]
+    out = out + B64_ALPHABET[int(floor(trip / 4096)) % 64]
+    if have1 { out = out + B64_ALPHABET[int(floor(trip / 64)) % 64] } else { out = out + "=" }
+    if have2 { out = out + B64_ALPHABET[trip % 64] } else { out = out + "=" }
+    i += 3
+  }
+  return out
+}
+
+fn b64_val(ch: str): Number {
+  if ch == "=" { return -1 }
+  imut idx = B64_ALPHABET.index_of(ch)
+  return idx
+}
+
+fn decode_base64_bytes(s: str): Bytes {
+  mut clean = s.replace("\r", "").replace("\n", "").replace(" ", "")
+  mut arr = []
+  mut i = 0
+  while i + 3 < len(clean) {
+    imut v0 = b64_val(clean[i])
+    imut v1 = b64_val(clean[i + 1])
+    imut v2 = b64_val(clean[i + 2])
+    imut v3 = b64_val(clean[i + 3])
+    if v0 < 0 or v1 < 0 { break }
+    mut n2 = v2
+    if n2 < 0 { n2 = 0 }
+    mut n3 = v3
+    if n3 < 0 { n3 = 0 }
+    imut trip = (v0 * 262144) + (v1 * 4096) + (n2 * 64) + n3
+    arr.push(int(floor(trip / 65536)) % 256)
+    if v2 >= 0 { arr.push(int(floor(trip / 256)) % 256) }
+    if v3 >= 0 { arr.push(trip % 256) }
+    i += 4
+  }
+  return Bytes(arr)
+}
+
+fn require_container(reg: Object, query: str): Object {
+  imut idx = find_container_index(reg, query)
+  if idx < 0 { return {ok: false, index: -1, container: {}, error: "Container not found: {query}"} }
+  return {ok: true, index: idx, container: reg.containers[idx], error: ""}
+}
+
+fn live_vm_map(): Object {
+  mut m = {}
+  for v in lcontainer_os.vm_list() {
+    m[str(v.id)] = v
+  }
+  return m
+}
+
+fn linux_pid_alive(vm_dir: str): Bool {
+  imut pf = "{vm_dir}/qemu.pid"
+  if not fs.exists(pf) { return false }
+  imut pid = read_file(pf).trim()
+  if pid == "" { return false }
+  imut res = lcontainer_os.exec_command("kill -0 {pid} 2>/dev/null")
+  return get(res, "ok", false)
+}
+
+fn sync_port_forwards_for_container(ct: Object, ip: str, active_pfs: List) {
+  if ip == "" { return }
+  imut ports = get(ct, "ports", [])
+  for p in ports {
+    imut hp = Number(get(p, "host", 0), 0)
+    imut gp = Number(get(p, "guest", 0), 0)
+    if hp <= 0 or gp <= 0 { continue }
+    mut found = false
+    for a in active_pfs {
+      if Number(get(a, "hostPort", 0), 0) == hp and Number(get(a, "guestPort", 0), 0) == gp and str(get(a, "guestIp", "")) == ip {
+        found = true
+        break
+      }
+    }
+    if not found {
+      lcontainer_os.pf_start(hp, ip, gp, "{ct.name}:{hp}->{gp}")
+    }
+  }
+}
+
+fn enrich_container_view(ct: Object, vm_map: Object, active_pfs: List): Object {
+  mut out = {}
+  for k, v in ct { out[k] = v }
+  imut cid = str(ct.id)
+  mut live = get(vm_map, cid, {found: false, state: "stopped"})
+  mut state_str = str(get(live, "state", "stopped"))
+  if state_str == "stopped" and linux_pid_alive(str(ct.vmDir)) {
+    state_str = "running"
+  }
+  out["state"] = state_str
+  out["hasDisplay"] = get(live, "hasDisplay", false)
+  out["displayVisible"] = get(live, "displayVisible", false)
+  out["uptimeSec"] = get(live, "uptimeSec", 0)
+  out["serialBytes"] = get(live, "serialBytes", 0)
+  out["lastError"] = get(live, "lastError", "")
+
+  mut ip = ""
+  if state_str == "running" or state_str == "starting" or state_str == "paused" {
+    ip = lookup_ip_for_mac(str(get(ct, "macAddr", "")))
+    if ip != "" and state_str == "running" {
+      sync_port_forwards_for_container(ct, ip, active_pfs)
+    }
+  }
+  out["ip"] = ip
+
+  mut phys = 0
+  mut virt = 0
+  if fs.exists(str(ct.diskPath)) {
+    imut di = lcontainer_os.disk_inspect(str(ct.diskPath))
+    phys = Number(get(di, "physicalBytes", 0), 0)
+    virt = Number(get(di, "virtualBytes", 0), 0)
+  }
+  out["diskPhysicalBytes"] = phys
+  out["diskVirtualBytes"] = virt
+
+  mut ct_pfs = []
+  for a in active_pfs {
+    if str(get(a, "guestIp", "")) == ip and ip != "" {
+      ct_pfs.push(a)
+    }
+  }
+  out["activeForwards"] = ct_pfs
+  return out
+}
+
+fn sync_container_runtime(&reg): List {
+  imut vm_map = live_vm_map()
+  imut active_pfs = lcontainer_os.pf_list()
+  mut out = []
+  for ct in get(reg, "containers", []) {
+    out.push(enrich_container_view(ct, vm_map, active_pfs))
+  }
+  return out
+}
+
+fn container_create(&reg, opts: Object): Object {
+  ensure_home_tree()
+  imut preset_id = str(get(opts, "preset", "win11-arm64-pro"))
+  imut preset = find_preset(preset_id)
+  imut raw_name = str(get(opts, "name", ""))
+  imut rand_tag = str(lcontainer_os.hash_text("ct:{now()}:{preset.id}").sha256).slice(0, 6)
+  mut cname = sanitize_name(raw_name)
+  if raw_name == "" {
+    cname = sanitize_name("{preset.id}-{rand_tag}")
+  }
+  if find_container_index(reg, cname) >= 0 {
+    return {ok: false, error: "A container named '{cname}' already exists"}
+  }
+
+  imut cid = str(lcontainer_os.hash_text("id:{cname}:{now()}").sha256).slice(0, 12)
+  imut vm_dir = "{containers_dir()}/{cid}"
+  lcontainer_os.ensure_dir(vm_dir)
+  imut default_share = "{vm_dir}/shared"
+  lcontainer_os.ensure_dir(default_share)
+
+  mut cpus = Number(get(opts, "cpus", 0), 0)
+  if cpus <= 0 { cpus = preset.defaultCpus }
+  mut mem_mb = Number(get(opts, "memMB", 0), 0)
+  if mem_mb <= 0 { mem_mb = preset.defaultMemMB }
+  mut disk_gb = Number(get(opts, "diskGB", 0), 0)
+  if disk_gb <= 0 { disk_gb = preset.defaultDiskGB }
+  imut disk_fmt = str(get(opts, "diskFormat", "raw")).lower()
+  imut is_test_uefi = get(opts, "testUefi", false) or preset.id == "uefi-arm64-test"
+
+  mut disk_ext = "img"
+  if disk_fmt == "vhdx" { disk_ext = "vhdx" }
+  else if disk_fmt == "vhd" { disk_ext = "vhd" }
+  imut disk_path = "{vm_dir}/disk.{disk_ext}"
+  imut prov_iso = "{vm_dir}/provision.iso"
+  imut efi_path = "{vm_dir}/nvram.bin"
+  imut mid_path = "{vm_dir}/machine.id"
+  imut con_log = "{vm_dir}/console.log"
+
+  mut disk_res = {}
+  imut base_disk = str(get(opts, "baseDiskPath", ""))
+  if base_disk != "" and fs.exists(base_disk) {
+    disk_res = lcontainer_os.disk_clone(base_disk, disk_path)
+  } else if is_test_uefi {
+    disk_res = lcontainer_os.esp_build(disk_path, 64, true)
+  } else {
+    disk_res = lcontainer_os.disk_create(disk_path, disk_gb, disk_fmt)
+  }
+  if not get(disk_res, "ok", false) {
+    return {ok: false, error: "Failed creating container disk at {disk_path}"}
+  }
+
+  mut share_path = str(get(opts, "shareHostPath", default_share))
+  if share_path == "" { share_path = default_share }
+  lcontainer_os.ensure_dir(share_path)
+
+  mut ct = {
+    id: cid,
+    name: cname,
+    preset: preset.id,
+    imageTag: str(get(opts, "imageTag", preset.tag)),
+    arch: str(get(opts, "arch", preset.arch)),
+    cpus: cpus,
+    memMB: mem_mb,
+    diskGB: disk_gb,
+    diskFormat: disk_fmt,
+    diskPath: disk_path,
+    isoPath: str(get(opts, "isoPath", "")),
+    provisionIsoPath: prov_iso,
+    efivarsPath: efi_path,
+    machineIdPath: mid_path,
+    consoleLogPath: con_log,
+    vmDir: vm_dir,
+    macAddr: generate_mac_addr(cid),
+    agentToken: generate_agent_token(cid),
+    username: str(get(opts, "username", "Admin")),
+    password: str(get(opts, "password", "lube")),
+    computerName: str(get(opts, "computerName", "LUBE-{cname.upper().slice(0, 8)}")),
+    timezone: str(get(opts, "timezone", "UTC")),
+    shareHostPath: share_path,
+    shareTag: str(get(opts, "shareTag", "lube-share")),
+    shareReadOnly: get(opts, "shareReadOnly", false),
+    graphics: get(opts, "graphics", true),
+    audio: get(opts, "audio", true),
+    nestedVirt: get(opts, "nestedVirt", false),
+    spiceClipboard: get(opts, "spiceClipboard", true),
+    vsock: get(opts, "vsock", true),
+    width: Number(get(opts, "width", 1920), 1920),
+    height: Number(get(opts, "height", 1200), 1200),
+    cmd: str(get(opts, "cmd", "")),
+    ports: get(opts, "ports", []),
+    env: get(opts, "env", {}),
+    runs: get(opts, "runs", []),
+    labels: get(opts, "labels", {}),
+    testUefi: is_test_uefi,
+    createdAt: int(time())
+  }
+
+  imut prov_res = build_provision_iso_for_container(ct, get(ct, "runs", []), get(ct, "env", {}))
+  if not get(prov_res, "ok", false) {
+    return {ok: false, error: "Failed building provisioning ISO"}
+  }
+
+  mut cts = get(reg, "containers", [])
+  cts.push(ct)
+  reg["containers"] = cts
+  reg["selectedId"] = cid
+  save_registry(reg)
+  return {ok: true, container: ct, provisionIso: prov_res, disk: disk_res}
+}
+
+fn qemu_command_preview(ct: Object): str {
+  imut arch = str(get(ct, "arch", "arm64"))
+  mut bin = "qemu-system-aarch64"
+  mut mach = "-machine virt,gic-version=3 -cpu host"
+  if arch == "x86_64" {
+    bin = "qemu-system-x86_64"
+    mach = "-machine q35 -cpu host"
+  }
+  mut fwd = "user,id=net0,hostfwd=tcp::4779-:4779"
+  for p in get(ct, "ports", []) {
+    fwd = fwd + ",hostfwd=tcp::{p.host}-:{p.guest}"
+  }
+  mut cmd = "{bin} {mach} -smp {ct.cpus} -m {ct.memMB} " +
+    "-drive if=none,id=nvme0,file=\"{ct.diskPath}\",format={ct.diskFormat} -device nvme,serial=lube0,drive=nvme0 " +
+    "-netdev {fwd} -device virtio-net-pci,netdev=net0,mac={ct.macAddr}"
+  if str(get(ct, "isoPath", "")) != "" {
+    cmd = cmd + " -cdrom \"{ct.isoPath}\""
+  }
+  return cmd
+}
+
+fn container_start(&reg, query: str, show_display: Bool = false): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  imut hi = lcontainer_os.host_info(lcontainer_home_dir())
+  if str(get(hi, "os", "")) == "macos" {
+    mut cfg = {}
+    for k, v in ct { cfg[k] = v }
+    cfg["showDisplay"] = show_display
+    if get(ct, "testUefi", false) {
+      cfg["provisionIsoPath"] = ""
+    }
+    imut res = lcontainer_os.vm_start(cfg)
+    return res
+  }
+
+  // Linux KVM / QEMU launch path
+  if str(get(hi, "os", "")) == "linux" {
+    imut qcmd = qemu_command_preview(ct)
+    if not get(hi, "kvmAvailable", false) {
+      return {ok: false, error: "/dev/kvm not accessible on host", qemuCommand: qcmd}
+    }
+    imut launch = "nohup {qcmd} -enable-kvm -display none -serial file:\"{ct.consoleLogPath}\" -pidfile \"{ct.vmDir}/qemu.pid\" >/dev/null 2>&1 &"
+    imut er = lcontainer_os.exec_command(launch)
+    return {ok: get(er, "ok", false), state: "running", qemuCommand: qcmd, output: get(er, "output", "")}
+  }
+
+  return {ok: false, error: "Direct VM start requires macOS Virtualization.framework or Linux KVM", qemuCommand: qemu_command_preview(ct)}
+}
+
+fn container_stop(&reg, query: str, force: Bool = false): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  imut pf = "{ct.vmDir}/qemu.pid"
+  if fs.exists(pf) {
+    imut pid = read_file(pf).trim()
+    if pid != "" {
+      if force { lcontainer_os.exec_command("kill -9 {pid} 2>/dev/null") }
+      else { lcontainer_os.exec_command("kill -TERM {pid} 2>/dev/null") }
+    }
+  }
+  return lcontainer_os.vm_stop(str(ct.id), force)
+}
+
+fn container_pause(reg: Object, query: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  return lcontainer_os.vm_pause(str(req.container.id))
+}
+
+fn container_resume(reg: Object, query: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  return lcontainer_os.vm_resume(str(req.container.id))
+}
+
+fn container_open_display(reg: Object, query: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  return lcontainer_os.vm_show_display(str(ct.id), "{ct.name} — Windows ({ct.arch})")
+}
+
+fn container_hide_display(reg: Object, query: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  return {ok: lcontainer_os.vm_hide_display(str(req.container.id))}
+}
+
+fn container_send_keys(reg: Object, query: str, combo: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  return lcontainer_os.vm_send_keys(str(req.container.id), combo)
+}
+
+fn container_screenshot(reg: Object, query: str, out_png: str = ""): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  mut dst = out_png
+  if dst == "" { dst = "{ct.vmDir}/screen-{int(time())}.png" }
+  imut r = lcontainer_os.vm_screenshot(str(ct.id), dst)
+  if get(r, "ok", false) { return {ok: true, path: dst} }
+  return r
+}
+
+fn container_logs(reg: Object, query: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  mut ring = lcontainer_os.vm_serial_read(str(ct.id))
+  if ring == "" and fs.exists(str(ct.consoleLogPath)) {
+    ring = read_file(str(ct.consoleLogPath))
+  }
+  return {ok: true, id: ct.id, name: ct.name, logs: ring}
+}
+
+fn container_snapshot_create(&reg, query: str, snap_name: str = ""): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  imut sid = str(lcontainer_os.hash_text("snap:{ct.id}:{now()}").sha256).slice(0, 10)
+  mut sname = snap_name
+  if sname == "" { sname = "snap-{sid}" }
+  imut sdir = "{snapshots_dir()}/{ct.id}-{sid}"
+  lcontainer_os.ensure_dir(sdir)
+  imut dst_disk = "{sdir}/disk.img"
+  imut dr = lcontainer_os.disk_clone(str(ct.diskPath), dst_disk)
+  if not get(dr, "ok", false) {
+    return {ok: false, error: "Snapshot CoW disk clone failed"}
+  }
+  mut dst_efi = ""
+  if fs.exists(str(ct.efivarsPath)) {
+    dst_efi = "{sdir}/nvram.bin"
+    lcontainer_os.disk_clone(str(ct.efivarsPath), dst_efi)
+  }
+  imut rec = {
+    id: sid,
+    containerId: ct.id,
+    containerName: ct.name,
+    name: sname,
+    diskPath: dst_disk,
+    efivarsPath: dst_efi,
+    cloneMethod: str(get(dr, "method", "copy")),
+    elapsedMs: get(dr, "elapsedMs", 0),
+    physicalBytes: get(dr, "physicalBytes", 0),
+    createdAt: int(time())
+  }
+  mut snaps = get(reg, "snapshots", [])
+  snaps.push(rec)
+  reg["snapshots"] = snaps
+  save_registry(reg)
+  return {ok: true, snapshot: rec}
+}
+
+fn container_snapshot_restore(&reg, query: str, snap_query: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  imut live = lcontainer_os.vm_status(str(ct.id))
+  if str(get(live, "state", "stopped")) == "running" {
+    return {ok: false, error: "Stop container '{ct.name}' before restoring snapshot"}
+  }
+  mut snap = {}
+  mut found = false
+  for s in get(reg, "snapshots", []) {
+    if str(s.containerId) == str(ct.id) and (str(s.id) == snap_query or str(s.name) == snap_query) {
+      snap = s
+      found = true
+      break
+    }
+  }
+  if not found { return {ok: false, error: "Snapshot not found: {snap_query}"} }
+  imut dr = lcontainer_os.disk_clone(str(snap.diskPath), str(ct.diskPath))
+  if str(get(snap, "efivarsPath", "")) != "" and fs.exists(str(snap.efivarsPath)) {
+    lcontainer_os.disk_clone(str(snap.efivarsPath), str(ct.efivarsPath))
+  }
+  return {ok: get(dr, "ok", false), snapshot: snap, method: get(dr, "method", ""), elapsedMs: get(dr, "elapsedMs", 0)}
+}
+
+fn container_clone(&reg, src_query: str, new_name: str = ""): Object {
+  imut req = require_container(reg, src_query)
+  if not req.ok { return req }
+  imut src = req.container
+  mut cname = sanitize_name(new_name)
+  if new_name == "" { cname = sanitize_name("{src.name}-clone-{str(int(time()) % 10000)}") }
+  return container_create(&reg, {
+    name: cname,
+    preset: src.preset,
+    arch: src.arch,
+    cpus: src.cpus,
+    memMB: src.memMB,
+    diskGB: src.diskGB,
+    diskFormat: src.diskFormat,
+    baseDiskPath: src.diskPath,
+    isoPath: src.isoPath,
+    ports: get(src, "ports", []),
+    env: get(src, "env", {}),
+    runs: get(src, "runs", []),
+    cmd: get(src, "cmd", ""),
+    testUefi: get(src, "testUefi", false)
+  })
+}
+
+fn container_remove(&reg, query: str, delete_files: Bool = true): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  lcontainer_os.vm_stop(str(ct.id), true)
+  if delete_files and fs.exists(str(ct.vmDir)) {
+    rm_rf(str(ct.vmDir))
+  }
+  mut next_cts = []
+  for it in get(reg, "containers", []) {
+    if str(it.id) != str(ct.id) { next_cts.push(it) }
+  }
+  reg["containers"] = next_cts
+  if str(get(reg, "selectedId", "")) == str(ct.id) {
+    if len(next_cts) > 0 { reg["selectedId"] = next_cts[0].id }
+    else { reg["selectedId"] = "" }
+  }
+  save_registry(reg)
+  return {ok: true, removedId: ct.id, name: ct.name}
+}
+
+fn container_build_file(&reg, cf_path: str, name: str = "", opts: Object = {}): Object {
+  if not fs.exists(cf_path) {
+    return {ok: false, error: "Containerfile not found: {cf_path}"}
+  }
+  imut spec = parse_containerfile(read_file(cf_path))
+  mut merged_ports = get(spec, "ports", [])
+  for p in get(opts, "ports", []) { merged_ports.push(p) }
+  mut cname = name
+  if cname == "" {
+    cname = sanitize_name(cf_path.split("/")[-1].replace("Containerfile", "win"))
+  }
+  return container_create(&reg, {
+    name: cname,
+    preset: str(get(spec, "from", "win11-arm64-pro")),
+    cpus: get(opts, "cpus", 4),
+    memMB: get(opts, "memMB", 4096),
+    diskGB: get(opts, "diskGB", 64),
+    isoPath: str(get(opts, "isoPath", "")),
+    ports: merged_ports,
+    env: get(spec, "env", {}),
+    runs: get(spec, "runs", []),
+    labels: get(spec, "labels", {}),
+    cmd: str(get(spec, "cmd", "")),
+    username: str(get(spec, "user", "Admin"))
+  })
+}
+
+fn port_forward_add(&reg, query: str, host_port: Number, guest_port: Number, label: str = ""): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  mut ports = get(ct, "ports", [])
+  ports.push({host: host_port, guest: guest_port, proto: "tcp"})
+  mut cts = reg.containers
+  mut ccopy = ct
+  ccopy["ports"] = ports
+  cts[req.index] = ccopy
+  reg["containers"] = cts
+  save_registry(reg)
+
+  imut ip = lookup_ip_for_mac(str(get(ct, "macAddr", "")))
+  if ip != "" {
+    mut lbl = label
+    if lbl == "" { lbl = "{ct.name}:{host_port}->{guest_port}" }
+    return lcontainer_os.pf_start(host_port, ip, guest_port, lbl)
+  }
+  return {ok: true, saved: true, pendingIp: true, hostPort: host_port, guestPort: guest_port}
+}
+
+fn agent_request(ct: Object, path: str, body_obj: Object = {}): Object {
+  imut ip = lookup_ip_for_mac(str(get(ct, "macAddr", "")))
+  if ip == "" {
+    return {ok: false, error: "Container '{ct.name}' has no active DHCP IP lease yet (Windows still booting or guest VirtIO/NAT not initialized)"}
+  }
+  imut payload = lcontainer_os.json_stringify(body_obj, false)
+  imut plen = len(Bytes(payload))
+  imut tok = str(get(ct, "agentToken", ""))
+  try {
+    imut sock = net.tcp_connect(ip, 4779, 2.5)
+    imut req_txt = "POST {path} HTTP/1.1\r\n" +
+      "Host: {ip}:4779\r\n" +
+      "Content-Type: application/json\r\n" +
+      "X-Lube-Token: {tok}\r\n" +
+      "Content-Length: {plen}\r\n" +
+      "Connection: close\r\n\r\n" +
+      payload
+    sock.send(req_txt)
+    mut raw_bytes = Bytes()
+    mut loops = 0
+    while loops < 100 and sock.is_open() {
+      imut chunk = sock.receive(1.5)
+      if len(chunk) == 0 { break }
+      raw_bytes = raw_bytes + chunk
+      loops += 1
+    }
+    sock.close()
+    imut raw = raw_bytes.decode()
+    imut sep = raw.index_of("\r\n\r\n")
+    if sep < 0 { return {ok: false, error: "Malformed agent response", raw: raw} }
+    imut json_str = raw.slice(sep + 4).trim()
+    return lcontainer_os.json_parse(json_str, {ok: false, raw: json_str})
+  } catch e {
+    return {ok: false, error: "Guest agent unreachable at {ip}:4779 ({str(e)})"}
+  }
+}
+
+fn container_exec(reg: Object, query: str, cmd: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  return agent_request(req.container, "/exec", {cmd: cmd})
+}
+
+fn container_guest_health(reg: Object, query: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  return agent_request(req.container, "/health", {})
+}
+
+fn container_launch_app(reg: Object, query: str, app: str, args: str = ""): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  return agent_request(req.container, "/launch", {app: app, args: args})
+}
+
+fn container_cp_to(reg: Object, query: str, host_path: str, guest_path: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  if not fs.exists(host_path) { return {ok: false, error: "Host file not found: {host_path}"} }
+  imut b64 = encode_base64_bytes(fs.read_bytes(host_path))
+  return agent_request(req.container, "/cp/write", {dst: guest_path, b64: b64})
+}
+
+fn container_cp_from(reg: Object, query: str, guest_path: str, host_path: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut res = agent_request(req.container, "/cp/read", {src: guest_path})
+  if not get(res, "ok", false) { return res }
+  imut data = decode_base64_bytes(str(get(res, "b64", "")))
+  fs.write_bytes(host_path, data)
+  return {ok: true, src: guest_path, dst: host_path, bytes: len(data)}
+}
