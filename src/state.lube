@@ -3,7 +3,7 @@ import fs
 import sys
 import lcontainer_os
 
-imut LCONTAINER_VERSION = "0.1.0"
+imut LCONTAINER_VERSION = "0.1.1"
 imut LCONTAINER_COMMIT = "lcontainer-c99-vz-0100"
 
 fn lcontainer_home_dir(): str {

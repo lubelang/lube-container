@@ -1,5 +1,5 @@
 # Lube Container (lcontainer) - Native Windows Containers & VMs in Lube + Pure C99/ObjC
-VERSION  := 0.1.0
+VERSION  := 0.1.1
 LUBE_DIR ?= /Volumes/1tb_External/dev/lube
 LUBE      = $(LUBE_DIR)/lube$(EXE)
 CC       ?= cc

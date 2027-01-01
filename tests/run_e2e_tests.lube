@@ -193,7 +193,7 @@ mut bin_path = "./lcontainer"
 if str(get(hi, "os", "")) == "windows" { bin_path = ".\\lcontainer.exe" }
 if fs.exists("lcontainer") or fs.exists("lcontainer.exe") {
   imut cli_v = lcontainer_os.exec_command("{bin_path} --version")
-  assert_true(get(cli_v, "ok", false) and str(get(cli_v, "output", "")).index_of("0.1.0") >= 0, "Compiled {bin_path} --version outputs 0.1.0")
+  assert_true(get(cli_v, "ok", false) and str(get(cli_v, "output", "")).index_of(LCONTAINER_VERSION) >= 0, "Compiled {bin_path} --version outputs {LCONTAINER_VERSION}")
   imut cli_ps = lcontainer_os.exec_command("{bin_path} ps")
   assert_true(get(cli_ps, "ok", false) and str(get(cli_ps, "output", "")).index_of("win11-e2e") >= 0, "Compiled {bin_path} ps lists created containers")
 }
