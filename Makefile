@@ -21,7 +21,7 @@ ifeq ($(UNAME),Darwin)
   OBJCFLAGS    += $(ARCH_FLAGS)
   PLUGIN_EXT   := .dylib
   PLUGIN_FLAGS := -dynamiclib -Wl,-undefined,dynamic_lookup $(ARCH_FLAGS)
-  OS_LIBS      := -lpthread -framework AppKit -framework WebKit -framework Foundation -framework CoreGraphics -framework Virtualization
+  OS_LIBS      := -lpthread -framework AppKit -framework WebKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework IOSurface -framework Virtualization
   PLUGIN_OBJS  := build_obj/lcontainer_os.o build_obj/lc_disk.o build_obj/vz_darwin.o
 else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME)))
   EXE          := .exe

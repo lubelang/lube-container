@@ -74,13 +74,95 @@ fn live_vm_map(): Object {
   return m
 }
 
-fn linux_pid_alive(vm_dir: str): Bool {
+fn qemu_pid_value(vm_dir: str): str {
   imut pf = "{vm_dir}/qemu.pid"
-  if not fs.exists(pf) { return false }
-  imut pid = read_file(pf).trim()
+  if not fs.exists(pf) { return "" }
+  return read_file(pf).trim()
+}
+
+fn linux_pid_alive(vm_dir: str): Bool {
+  imut pid = qemu_pid_value(vm_dir)
   if pid == "" { return false }
   imut res = lcontainer_os.exec_command("kill -0 {pid} 2>/dev/null")
-  return get(res, "ok", false)
+  if get(res, "ok", false) { return true }
+  lcontainer_os.exec_command("rm -f \"{vm_dir}/qemu.pid\" \"{vm_dir}/qemu.mon\" \"{vm_dir}/qemu.paused\" \"{vm_dir}/qemu.headless\"")
+  return false
+}
+
+fn qemu_find_bin(name: str): str {
+  for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+    imut cand = "{dir}/{name}"
+    if fs.exists(cand) { return cand }
+  }
+  imut res = lcontainer_os.exec_command("command -v {name} 2>/dev/null")
+  if get(res, "ok", false) {
+    imut p = str(get(res, "output", "")).trim()
+    if p != "" { return p }
+  }
+  return ""
+}
+
+fn qemu_edk2_firmware(arch: str): Object {
+  mut code = ""
+  mut vars = ""
+  imut dirs = ["/opt/homebrew/share/qemu", "/usr/local/share/qemu", "/usr/share/qemu", "/usr/share/AAVMF", "/usr/share/edk2/aarch64"]
+  if arch == "x86_64" {
+    for d in dirs {
+      for cf in ["edk2-x86_64-code.fd", "OVMF_CODE.fd"] {
+        if code == "" and fs.exists("{d}/{cf}") { code = "{d}/{cf}" }
+      }
+      for vf in ["edk2-i386-vars.fd", "OVMF_VARS.fd"] {
+        if vars == "" and fs.exists("{d}/{vf}") { vars = "{d}/{vf}" }
+      }
+    }
+  } else {
+    for d in dirs {
+      for cf in ["edk2-aarch64-code.fd", "AAVMF_CODE.fd", "QEMU_EFI.fd"] {
+        if code == "" and fs.exists("{d}/{cf}") { code = "{d}/{cf}" }
+      }
+      for vf in ["edk2-aarch64-vars.fd", "AAVMF_VARS.fd"] {
+        if vars == "" and fs.exists("{d}/{vf}") { vars = "{d}/{vf}" }
+      }
+    }
+  }
+  return {ok: code != "", code: code, vars: vars}
+}
+
+fn qemu_is_available(arch: str): Bool {
+  mut bin_name = "qemu-system-aarch64"
+  if arch == "x86_64" { bin_name = "qemu-system-x86_64" }
+  if qemu_find_bin(bin_name) == "" { return false }
+  return get(qemu_edk2_firmware(arch), "ok", false)
+}
+
+fn qemu_fast_available(ct: Object): Bool {
+  imut arch = str(get(ct, "arch", "arm64"))
+  if get(ct, "testUefi", false) { return false }
+  imut req_b = str(get(ct, "backend", "")).lower()
+  if req_b == "vz" or req_b == "apple-virtualization" { return false }
+  mut bin_name = "qemu-system-aarch64"
+  if arch == "x86_64" { bin_name = "qemu-system-x86_64" }
+  for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+    if fs.exists("{d}/{bin_name}") { return true }
+  }
+  return false
+}
+
+fn qemu_uses_backend(ct: Object, hi: Object): Bool {
+  if str(get(hi, "os", "")) != "macos" { return false }
+  if get(ct, "testUefi", false) { return false }
+  imut req_b = str(get(ct, "backend", "")).lower()
+  if req_b == "vz" or req_b == "apple-virtualization" { return false }
+  return qemu_is_available(str(get(ct, "arch", "arm64")))
+}
+
+fn qemu_mon_send(vm_dir: str, mon_cmd: str): Object {
+  imut sock = "{vm_dir}/qemu.mon"
+  if not fs.exists(sock) or not linux_pid_alive(vm_dir) {
+    return {ok: false, error: "QEMU monitor socket unavailable"}
+  }
+  imut py = "/usr/bin/python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.settimeout(3.0); s.connect(sys.argv[1]); s.sendall((sys.argv[2]+chr(10)).encode()); time.sleep(0.25); s.close()' \"{sock}\" \"{mon_cmd}\""
+  return lcontainer_os.exec_command(py)
 }
 
 fn sync_port_forwards_for_container(ct: Object, ip: str, active_pfs: List) {
@@ -109,15 +191,31 @@ fn enrich_container_view(ct: Object, vm_map: Object, active_pfs: List): Object {
   imut cid = str(ct.id)
   mut live = get(vm_map, cid, {found: false, state: "stopped"})
   mut state_str = str(get(live, "state", "stopped"))
+  mut q_alive = false
   if state_str == "stopped" and linux_pid_alive(str(ct.vmDir)) {
-    state_str = "running"
+    q_alive = true
+    if fs.exists("{ct.vmDir}/qemu.paused") { state_str = "paused" }
+    else { state_str = "running" }
   }
   out["state"] = state_str
-  out["hasDisplay"] = get(live, "hasDisplay", false)
-  out["displayVisible"] = get(live, "displayVisible", false)
-  out["uptimeSec"] = get(live, "uptimeSec", 0)
-  out["serialBytes"] = get(live, "serialBytes", 0)
-  out["lastError"] = get(live, "lastError", "")
+  if q_alive {
+    out["backend"] = "qemu-hvf"
+    out["hasDisplay"] = not fs.exists("{ct.vmDir}/qemu.headless")
+    out["displayVisible"] = not fs.exists("{ct.vmDir}/qemu.headless")
+    out["uptimeSec"] = 0
+    out["serialBytes"] = 0
+    out["lastError"] = ""
+  } else {
+    if str(get(ct, "backend", "")) == "" {
+      if qemu_fast_available(ct) { out["backend"] = "qemu-hvf" }
+      else { out["backend"] = "apple-virtualization" }
+    }
+    out["hasDisplay"] = get(live, "hasDisplay", false)
+    out["displayVisible"] = get(live, "displayVisible", false)
+    out["uptimeSec"] = get(live, "uptimeSec", 0)
+    out["serialBytes"] = get(live, "serialBytes", 0)
+    out["lastError"] = get(live, "lastError", "")
+  }
 
   mut ip = ""
   if state_str == "running" or state_str == "starting" or state_str == "paused" {
@@ -270,31 +368,138 @@ fn container_create(&reg, opts: Object): Object {
 
 fn qemu_command_preview(ct: Object): str {
   imut arch = str(get(ct, "arch", "arm64"))
-  mut bin = "qemu-system-aarch64"
-  mut mach = "-machine virt,gic-version=3 -cpu host"
+  mut bin_name = "qemu-system-aarch64"
+  mut mach = "-machine virt,gic-version=3,highmem=on -accel hvf -cpu host"
   if arch == "x86_64" {
-    bin = "qemu-system-x86_64"
+    bin_name = "qemu-system-x86_64"
     mach = "-machine q35 -cpu host"
   }
-  mut fwd = "user,id=net0,hostfwd=tcp::4779-:4779"
+  imut found_bin = qemu_find_bin(bin_name)
+  mut bin = bin_name
+  if found_bin != "" { bin = found_bin }
+  imut fw = qemu_edk2_firmware(arch)
+  mut fwd = "user,id=net0"
+  mut has_4779 = false
   for p in get(ct, "ports", []) {
-    fwd = fwd + ",hostfwd=tcp::{p.host}-:{p.guest}"
+    if Number(get(p, "host", 0), 0) == 4779 { has_4779 = true }
+    fwd = fwd + ",hostfwd=tcp:127.0.0.1:{p.host}-:{p.guest}"
   }
-  mut cmd = "{bin} {mach} -smp {ct.cpus} -m {ct.memMB} " +
-    "-drive if=none,id=nvme0,file=\"{ct.diskPath}\",format={ct.diskFormat} -device nvme,serial=lube0,drive=nvme0 " +
-    "-netdev {fwd} -device virtio-net-pci,netdev=net0,mac={ct.macAddr}"
+  if not has_4779 {
+    fwd = fwd + ",hostfwd=tcp:127.0.0.1:4779-:4779"
+  }
+  mut cmd = "\"{bin}\" -name \"{ct.name} — Lube Container\" {mach} -smp {ct.cpus} -m {ct.memMB} "
+  if get(fw, "ok", false) {
+    cmd = cmd + "-drive if=pflash,format=raw,readonly=on,file=\"{fw.code}\" "
+    if str(get(fw, "vars", "")) != "" {
+      cmd = cmd + "-drive if=pflash,format=raw,file=\"{ct.vmDir}/qemu-vars.fd\" "
+    }
+  }
+  cmd = cmd + "-device ramfb -device qemu-xhci,id=xhci0 -device usb-kbd -device usb-tablet " +
+    "-drive if=none,id=nvme0,file=\"{ct.diskPath}\",format={ct.diskFormat} -device nvme,serial=lube0,drive=nvme0,bootindex=1 "
   if str(get(ct, "isoPath", "")) != "" {
-    cmd = cmd + " -cdrom \"{ct.isoPath}\""
+    cmd = cmd + "-drive if=none,id=iso0,media=cdrom,readonly=on,file=\"{ct.isoPath}\" -device usb-storage,bus=xhci0.0,drive=iso0,bootindex=2 "
   }
+  if not get(ct, "testUefi", false) and str(get(ct, "provisionIsoPath", "")) != "" and fs.exists(str(ct.provisionIsoPath)) {
+    cmd = cmd + "-drive if=none,id=prov0,media=cdrom,readonly=on,file=\"{ct.provisionIsoPath}\" -device usb-storage,bus=xhci0.0,drive=prov0 "
+  }
+  cmd = cmd + "-netdev {fwd} -device virtio-net-pci,netdev=net0,mac={ct.macAddr}"
   return cmd
+}
+
+fn container_attach_iso(&reg, query: str, iso_path: str): Object {
+  imut req = require_container(reg, query)
+  if not req.ok { return req }
+  imut ct = req.container
+  imut vm_map = live_vm_map()
+  imut live = get(vm_map, str(ct.id), {state: "stopped"})
+  imut st = str(get(live, "state", "stopped"))
+  if st == "running" or st == "starting" or st == "paused" {
+    return {ok: false, error: "Stop the VM before changing the attached installer ISO"}
+  }
+  imut clean_iso = iso_path.trim()
+  if clean_iso != "" and not fs.exists(clean_iso) {
+    return {ok: false, error: "ISO file not found: {clean_iso}"}
+  }
+  mut updated = {}
+  for k, v in ct { updated[k] = v }
+  updated["isoPath"] = clean_iso
+  mut cts = get(reg, "containers", [])
+  cts[req.index] = updated
+  reg["containers"] = cts
+  save_registry(reg)
+  build_provision_iso_for_container(updated, get(updated, "runs", []), get(updated, "env", {}))
+  return {ok: true, container: updated}
 }
 
 fn container_start(&reg, query: str, show_display: Bool = false): Object {
   imut req = require_container(reg, query)
   if not req.ok { return req }
   imut ct = req.container
+  imut attached_iso = str(get(ct, "isoPath", ""))
+  if attached_iso != "" and not fs.exists(attached_iso) {
+    return {ok: false, error: "Attached installer ISO not found: {attached_iso}"}
+  }
+  mut phys = 0
+  if fs.exists(str(ct.diskPath)) {
+    imut di = lcontainer_os.disk_inspect(str(ct.diskPath))
+    phys = Number(get(di, "physicalBytes", 0), 0)
+  }
+  if not get(ct, "testUefi", false) and attached_iso == "" and phys < 1048576 {
+    return {ok: false, error: "No installer ISO attached and OS disk is uninitialized. Attach an ISO first."}
+  }
   imut hi = lcontainer_os.host_info(lcontainer_home_dir())
   if str(get(hi, "os", "")) == "macos" {
+    if qemu_uses_backend(ct, hi) {
+      if linux_pid_alive(str(ct.vmDir)) {
+        if show_display { container_open_display(reg, str(ct.id)) }
+        return {ok: true, state: "running", macAddr: ct.macAddr, backend: "qemu-hvf"}
+      }
+      if not get(ct, "testUefi", false) and attached_iso != "" and phys < 1048576 {
+        build_provision_iso_for_container(ct, get(ct, "runs", []), get(ct, "env", {}))
+      }
+      imut fw = qemu_edk2_firmware(str(get(ct, "arch", "arm64")))
+      imut vars_fd = "{ct.vmDir}/qemu-vars.fd"
+      if str(get(fw, "vars", "")) != "" and not fs.exists(vars_fd) {
+        lcontainer_os.exec_command("cp -f \"{fw.vars}\" \"{vars_fd}\" && chmod u+w \"{vars_fd}\"")
+      }
+      lcontainer_os.exec_command("rm -f \"{ct.vmDir}/qemu.mon\" \"{ct.vmDir}/qemu.pid\" \"{ct.vmDir}/qemu.paused\" \"{ct.vmDir}/qemu.headless\"")
+      if not show_display {
+        lcontainer_os.exec_command("touch \"{ct.vmDir}/qemu.headless\"")
+      }
+      imut qcmd = qemu_command_preview(ct)
+      mut disp_flag = "-display none"
+      if show_display { disp_flag = "-display cocoa" }
+      imut qlog = "{ct.vmDir}/qemu.log"
+      imut launch = "nohup {qcmd} {disp_flag} -serial file:\"{ct.consoleLogPath}\" -monitor unix:\"{ct.vmDir}/qemu.mon\",server,nowait -pidfile \"{ct.vmDir}/qemu.pid\" </dev/null >\"{qlog}\" 2>&1 &"
+      lcontainer_os.exec_command(launch)
+      sleep(0.45)
+      if not linux_pid_alive(str(ct.vmDir)) {
+        mut err_msg = "QEMU failed to start"
+        if fs.exists(qlog) {
+          imut log_txt = read_file(qlog).trim()
+          if log_txt != "" { err_msg = log_txt }
+        }
+        return {ok: false, error: err_msg, qemuCommand: qcmd}
+      }
+      if attached_iso != "" and phys < 1048576 {
+        imut bk_py = "{ct.vmDir}/qemu-bootkey.py"
+        write_file(bk_py,
+          "import socket, sys, time\n" +
+          "time.sleep(3.5)\n" +
+          "for _ in range(14):\n" +
+          "    try:\n" +
+          "        s = socket.socket(socket.AF_UNIX)\n" +
+          "        s.settimeout(1.0)\n" +
+          "        s.connect(sys.argv[1])\n" +
+          "        s.sendall(b'sendkey ret\\n')\n" +
+          "        s.close()\n" +
+          "    except Exception:\n" +
+          "        pass\n" +
+          "    time.sleep(0.55)\n")
+        lcontainer_os.exec_command("(/usr/bin/python3 \"{bk_py}\" \"{ct.vmDir}/qemu.mon\") </dev/null >/dev/null 2>&1 &")
+      }
+      return {ok: true, state: "running", macAddr: ct.macAddr, backend: "qemu-hvf", qemuCommand: qcmd}
+    }
     mut cfg = {}
     for k, v in ct { cfg[k] = v }
     cfg["showDisplay"] = show_display
@@ -323,13 +528,15 @@ fn container_stop(&reg, query: str, force: Bool = false): Object {
   imut req = require_container(reg, query)
   if not req.ok { return req }
   imut ct = req.container
-  imut pf = "{ct.vmDir}/qemu.pid"
-  if fs.exists(pf) {
-    imut pid = read_file(pf).trim()
-    if pid != "" {
-      if force { lcontainer_os.exec_command("kill -9 {pid} 2>/dev/null") }
-      else { lcontainer_os.exec_command("kill -TERM {pid} 2>/dev/null") }
+  imut pid = qemu_pid_value(str(ct.vmDir))
+  if pid != "" {
+    if not force and fs.exists("{ct.vmDir}/qemu.mon") {
+      qemu_mon_send(str(ct.vmDir), "quit")
+      sleep(0.25)
     }
+    lcontainer_os.exec_command("kill -9 {pid} 2>/dev/null || true")
+    lcontainer_os.exec_command("rm -f \"{ct.vmDir}/qemu.pid\" \"{ct.vmDir}/qemu.mon\" \"{ct.vmDir}/qemu.paused\" \"{ct.vmDir}/qemu.headless\"")
+    return {ok: true, error: ""}
   }
   return lcontainer_os.vm_stop(str(ct.id), force)
 }
@@ -337,19 +544,41 @@ fn container_stop(&reg, query: str, force: Bool = false): Object {
 fn container_pause(reg: Object, query: str): Object {
   imut req = require_container(reg, query)
   if not req.ok { return req }
-  return lcontainer_os.vm_pause(str(req.container.id))
+  imut ct = req.container
+  if linux_pid_alive(str(ct.vmDir)) {
+    imut mr = qemu_mon_send(str(ct.vmDir), "stop")
+    if get(mr, "ok", false) {
+      lcontainer_os.exec_command("touch \"{ct.vmDir}/qemu.paused\"")
+    }
+    return mr
+  }
+  return lcontainer_os.vm_pause(str(ct.id))
 }
 
 fn container_resume(reg: Object, query: str): Object {
   imut req = require_container(reg, query)
   if not req.ok { return req }
-  return lcontainer_os.vm_resume(str(req.container.id))
+  imut ct = req.container
+  if linux_pid_alive(str(ct.vmDir)) {
+    imut mr = qemu_mon_send(str(ct.vmDir), "cont")
+    lcontainer_os.exec_command("rm -f \"{ct.vmDir}/qemu.paused\"")
+    return mr
+  }
+  return lcontainer_os.vm_resume(str(ct.id))
 }
 
 fn container_open_display(reg: Object, query: str): Object {
   imut req = require_container(reg, query)
   if not req.ok { return req }
   imut ct = req.container
+  if linux_pid_alive(str(ct.vmDir)) {
+    if fs.exists("{ct.vmDir}/qemu.headless") {
+      return {ok: false, error: "VM started headless; stop VM and click Start + Display to open the QEMU window"}
+    }
+    imut pid = qemu_pid_value(str(ct.vmDir))
+    lcontainer_os.exec_command("osascript -e 'tell application \"System Events\" to set frontmost of (first process whose unix id is {pid}) to true' 2>/dev/null || true")
+    return {ok: true, backend: "qemu-hvf"}
+  }
   return lcontainer_os.vm_show_display(str(ct.id), "{ct.name} — Windows ({ct.arch})")
 }
 
@@ -362,6 +591,15 @@ fn container_hide_display(reg: Object, query: str): Object {
 fn container_send_keys(reg: Object, query: str, combo: str): Object {
   imut req = require_container(reg, query)
   if not req.ok { return req }
+  imut ct = req.container
+  if linux_pid_alive(str(ct.vmDir)) {
+    mut mapped = combo.lower().trim()
+    if mapped == "enter" or mapped == "return" { mapped = "ret" }
+    else if mapped == "space" { mapped = "spc" }
+    else if mapped == "ctrl+alt+del" or mapped == "ctrl+alt+delete" { mapped = "ctrl-alt-delete" }
+    else { mapped = mapped.replace("+", "-") }
+    return qemu_mon_send(str(ct.vmDir), "sendkey {mapped}")
+  }
   return lcontainer_os.vm_send_keys(str(req.container.id), combo)
 }
 
@@ -371,6 +609,18 @@ fn container_screenshot(reg: Object, query: str, out_png: str = ""): Object {
   imut ct = req.container
   mut dst = out_png
   if dst == "" { dst = "{ct.vmDir}/screen-{int(time())}.png" }
+  if linux_pid_alive(str(ct.vmDir)) {
+    imut ppm = "{ct.vmDir}/screen-tmp.ppm"
+    imut mr = qemu_mon_send(str(ct.vmDir), "screendump \"{ppm}\"")
+    if not get(mr, "ok", false) or not fs.exists(ppm) {
+      return {ok: false, error: "QEMU screendump failed"}
+    }
+    imut conv = lcontainer_os.exec_command("/usr/bin/sips -s format png \"{ppm}\" --out \"{dst}\" >/dev/null && rm -f \"{ppm}\"")
+    if get(conv, "ok", false) and fs.exists(dst) {
+      return {ok: true, path: dst}
+    }
+    return {ok: false, error: "Failed converting screenshot to PNG"}
+  }
   imut r = lcontainer_os.vm_screenshot(str(ct.id), dst)
   if get(r, "ok", false) { return {ok: true, path: dst} }
   return r

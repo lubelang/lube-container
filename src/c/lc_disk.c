@@ -951,6 +951,241 @@ static LubeValue fn_iso_build(LubeVM *vm, int argc, const LubeValue *argv) {
     return res;
 }
 
+typedef struct {
+    uint16_t num;
+    uint32_t start;
+    uint32_t len;
+} UdfPartDesc;
+
+static int udf_find_part_start(const UdfPartDesc *parts, int nparts,
+                               const uint16_t *map_nums, int nmaps,
+                               uint16_t pref, uint32_t *out_start) {
+    if (pref < (uint16_t)nmaps) {
+        uint16_t target = map_nums[pref];
+        for (int i = 0; i < nparts; i++) {
+            if (parts[i].num == target) { *out_start = parts[i].start; return 1; }
+        }
+    }
+    for (int i = 0; i < nparts; i++) {
+        if (parts[i].num == pref) { *out_start = parts[i].start; return 1; }
+    }
+    if (nparts == 1 && pref == 0) { *out_start = parts[0].start; return 1; }
+    return 0;
+}
+
+static void udf_decode_ostr(const uint8_t *src, size_t len, char *out, size_t cap) {
+    size_t oi = 0;
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!src || len == 0) return;
+    uint8_t comp = src[0];
+    if (comp == 8) {
+        for (size_t i = 1; i < len && src[i] != '\0' && oi + 2 < cap; i++) {
+            uint8_t c = src[i];
+            if (c < 0x80u) out[oi++] = (char)c;
+            else if (oi + 3 < cap) {
+                out[oi++] = (char)(0xC0u | (c >> 6));
+                out[oi++] = (char)(0x80u | (c & 0x3Fu));
+            }
+        }
+    } else if (comp == 16) {
+        for (size_t i = 1; i + 1 < len; i += 2) {
+            uint16_t ch = ((uint16_t)src[i] << 8) | (uint16_t)src[i + 1];
+            if (ch == 0) break;
+            if (ch < 0x80u && oi + 1 < cap) {
+                out[oi++] = (char)ch;
+            } else if (ch < 0x800u && oi + 2 < cap) {
+                out[oi++] = (char)(0xC0u | (ch >> 6));
+                out[oi++] = (char)(0x80u | (ch & 0x3Fu));
+            } else if (oi + 3 < cap) {
+                out[oi++] = (char)(0xE0u | (ch >> 12));
+                out[oi++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+                out[oi++] = (char)(0x80u | (ch & 0x3Fu));
+            }
+        }
+    } else {
+        for (size_t i = 0; i < len && src[i] != '\0' && oi + 1 < cap; i++) {
+            out[oi++] = (src[i] >= 32 && src[i] < 127) ? (char)src[i] : '?';
+        }
+    }
+    out[oi] = '\0';
+}
+
+static int iso_seek_lba(FILE *fp, uint64_t lba) {
+#ifdef _WIN32
+    return _fseeki64(fp, (__int64)(lba * 2048ULL), SEEK_SET);
+#else
+    return fseeko(fp, (off_t)(lba * 2048ULL), SEEK_SET);
+#endif
+}
+
+static int inspect_udf_root(FILE *fp, LubeVM *vm, char *vol_id, size_t vol_cap,
+                            uint32_t *out_blocks, LubeValue entries,
+                            int *has_unattend, int *has_sources, int *has_efi) {
+    uint8_t sec[2048];
+    int has_nsr = 0;
+    for (int s = 16; s < 32; s++) {
+        if (iso_seek_lba(fp, (uint64_t)s) != 0) break;
+        if (fread(sec, 1, 2048, fp) != 2048) break;
+        if (memcmp(sec + 1, "NSR02", 5) == 0 || memcmp(sec + 1, "NSR03", 5) == 0) {
+            has_nsr = 1;
+            break;
+        }
+        if (memcmp(sec + 1, "TEA01", 5) == 0) break;
+    }
+    if (!has_nsr) return 0;
+
+    if (iso_seek_lba(fp, 256ULL) != 0 || fread(sec, 1, 2048, fp) != 2048) return 0;
+    if (r_u16le(sec) != 2u) return 0; /* Anchor Volume Descriptor Pointer */
+    uint32_t vds_len = r_u32le(sec + 16);
+    uint32_t vds_loc = r_u32le(sec + 20);
+    if (vds_len < 2048u || vds_len > 1048576u) return 0;
+
+    UdfPartDesc parts[16];
+    int nparts = 0;
+    uint16_t map_nums[16];
+    int nmaps = 0;
+    memset(parts, 0, sizeof(parts));
+    memset(map_nums, 0, sizeof(map_nums));
+    int found_lvd = 0;
+    uint32_t fsd_blk = 0, fsd_len = 0;
+    uint16_t fsd_part = 0;
+    uint32_t nsec = vds_len / 2048u;
+    for (uint32_t i = 0; i < nsec; i++) {
+        if (iso_seek_lba(fp, (uint64_t)vds_loc + i) != 0) break;
+        if (fread(sec, 1, 2048, fp) != 2048) break;
+        uint16_t tag = r_u16le(sec);
+        if (tag == 5u && nparts < 16) { /* Partition Descriptor */
+            parts[nparts].num = r_u16le(sec + 22);
+            parts[nparts].start = r_u32le(sec + 188);
+            parts[nparts].len = r_u32le(sec + 192);
+            uint64_t endb = (uint64_t)parts[nparts].start + (uint64_t)parts[nparts].len;
+            if (endb > *out_blocks && endb < 0xFFFFFFFFULL) *out_blocks = (uint32_t)endb;
+            nparts++;
+        } else if (tag == 6u) { /* Logical Volume Descriptor */
+            uint8_t dlen = sec[211];
+            if (dlen > 0 && dlen <= 127u) {
+                udf_decode_ostr(sec + 84, (size_t)dlen, vol_id, vol_cap);
+            }
+            fsd_len = r_u32le(sec + 248);
+            fsd_blk = r_u32le(sec + 252);
+            fsd_part = r_u16le(sec + 256);
+            uint32_t mt_len = r_u32le(sec + 264);
+            uint32_t n_pm = r_u32le(sec + 268);
+            size_t mo = 440u;
+            nmaps = 0;
+            for (uint32_t m = 0; m < n_pm && nmaps < 16 && mo + 2u <= 440u + mt_len && mo + 2u <= 2048u; m++) {
+                uint8_t mtype = sec[mo];
+                uint8_t mlen = sec[mo + 1];
+                if (mlen < 2u || mo + mlen > 2048u) break;
+                if (mtype == 1u && mlen >= 6u) {
+                    map_nums[nmaps++] = r_u16le(sec + mo + 4);
+                } else {
+                    map_nums[nmaps++] = 0xFFFFu;
+                }
+                mo += mlen;
+            }
+            found_lvd = 1;
+        } else if (tag == 8u) {
+            break;
+        }
+    }
+    uint32_t fsd_pstart = 0;
+    if (!found_lvd || fsd_len < 512u || !udf_find_part_start(parts, nparts, map_nums, nmaps, fsd_part, &fsd_pstart)) return 0;
+
+    if (iso_seek_lba(fp, (uint64_t)fsd_pstart + (uint64_t)fsd_blk) != 0) return 0;
+    if (fread(sec, 1, 2048, fp) != 2048 || r_u16le(sec) != 256u) return 0; /* FSD */
+
+    uint32_t root_blk = r_u32le(sec + 404);
+    uint16_t root_part = r_u16le(sec + 408);
+    uint32_t root_pstart = 0;
+    if (!udf_find_part_start(parts, nparts, map_nums, nmaps, root_part, &root_pstart)) return 0;
+    if (iso_seek_lba(fp, (uint64_t)root_pstart + (uint64_t)root_blk) != 0) return 0;
+    if (fread(sec, 1, 2048, fp) != 2048) return 0;
+
+    uint16_t fetag = r_u16le(sec);
+    uint16_t icb_flags = r_u16le(sec + 18) & 7u;
+    uint32_t lea = 0, lad = 0;
+    size_t ad_off = 0;
+    if (fetag == 261u) {
+        lea = r_u32le(sec + 168); lad = r_u32le(sec + 172); ad_off = 176u + (size_t)lea;
+    } else if (fetag == 266u) {
+        lea = r_u32le(sec + 208); lad = r_u32le(sec + 212); ad_off = 216u + (size_t)lea;
+    } else {
+        return 0;
+    }
+    if (ad_off + lad > 2048u) return 0;
+
+    uint8_t *dirbuf = NULL;
+    size_t dir_len = 0;
+    if (icb_flags == 3u) {
+        dir_len = lad;
+        dirbuf = (uint8_t *)malloc(dir_len ? dir_len : 1u);
+        if (dirbuf && dir_len) memcpy(dirbuf, sec + ad_off, dir_len);
+    } else if ((icb_flags == 0u || icb_flags == 1u) && lad >= (icb_flags == 0u ? 8u : 16u)) {
+        uint32_t ext_len = r_u32le(sec + ad_off) & 0x3FFFFFFFu;
+        uint32_t ext_blk = r_u32le(sec + ad_off + 4);
+        uint16_t ext_part = (icb_flags == 1u) ? r_u16le(sec + ad_off + 8) : root_part;
+        uint32_t ext_pstart = 0;
+        if (udf_find_part_start(parts, nparts, map_nums, nmaps, ext_part, &ext_pstart) &&
+            ext_len > 0 && ext_len <= 1048576u) {
+            dir_len = ext_len;
+            dirbuf = (uint8_t *)malloc(dir_len);
+            if (dirbuf) {
+                if (iso_seek_lba(fp, (uint64_t)ext_pstart + (uint64_t)ext_blk) != 0 ||
+                    fread(dirbuf, 1, dir_len, fp) != dir_len) {
+                    free(dirbuf);
+                    dirbuf = NULL;
+                }
+            }
+        }
+    }
+    if (!dirbuf) return 0;
+
+    size_t p = 0;
+    int count = 0;
+    while (p + 38u <= dir_len) {
+        if (r_u16le(dirbuf + p) != 257u) break;
+        uint8_t ch = dirbuf[p + 18];
+        uint8_t lfi = dirbuf[p + 19];
+        uint16_t liu = r_u16le(dirbuf + p + 36);
+        size_t rec = (38u + (size_t)liu + (size_t)lfi + 3u) & ~3u;
+        if (rec == 0 || p + rec > dir_len) break;
+        if (!(ch & 8u) && lfi > 0) {
+            char name[256];
+            udf_decode_ostr(dirbuf + p + 38u + (size_t)liu, (size_t)lfi, name, sizeof(name));
+            int is_dir = (ch & 2u) != 0;
+            uint64_t fsize = 0;
+            if (!is_dir && count < 128) {
+                uint32_t cblk = r_u32le(dirbuf + p + 24);
+                uint16_t cpart = r_u16le(dirbuf + p + 28);
+                uint32_t cpstart = 0;
+                uint8_t csec[2048];
+                if (udf_find_part_start(parts, nparts, map_nums, nmaps, cpart, &cpstart) &&
+                    iso_seek_lba(fp, (uint64_t)cpstart + (uint64_t)cblk) == 0 &&
+                    fread(csec, 1, 2048, fp) == 2048) {
+                    uint16_t ctag = r_u16le(csec);
+                    if (ctag == 261u || ctag == 266u) {
+                        fsize = (uint64_t)r_u32le(csec + 56) | ((uint64_t)r_u32le(csec + 60) << 32);
+                    }
+                }
+            }
+            if (strcasecmp(name, "autounattend.xml") == 0) *has_unattend = 1;
+            if (strcasecmp(name, "sources") == 0) *has_sources = 1;
+            if (strcasecmp(name, "efi") == 0) *has_efi = 1;
+            LubeValue eo = d_lube->new_object(vm);
+            d_lube->object_set(vm, eo, "name", d_lube->new_str(vm, name, strlen(name)));
+            d_lube->object_set(vm, eo, "isDir", d_lube->boolean(is_dir));
+            d_lube->object_set(vm, eo, "sizeBytes", d_lube->number_value((double)fsize));
+            d_lube->list_push(entries, eo);
+            count++;
+        }
+        p += rec;
+    }
+    free(dirbuf);
+    return count > 0 ? 1 : 0;
+}
+
 static LubeValue fn_iso_inspect(LubeVM *vm, int argc, const LubeValue *argv) {
     (void)argc;
     const char *path = d_lube->str(argv[0], NULL);
@@ -962,11 +1197,12 @@ static LubeValue fn_iso_inspect(LubeVM *vm, int argc, const LubeValue *argv) {
         return err;
     }
     uint8_t sec[2048];
-    int valid_pvd = 0, has_joliet = 0;
-    char vol_id[64] = {0}, sys_id[64] = {0};
-    uint32_t vol_blocks = 0, root_lba = 0, root_len = 0, jroot_lba = 0, jroot_len = 0;
+    int valid_pvd = 0, has_joliet = 0, has_evd = 0;
+    char vol_id[128] = {0}, sys_id[64] = {0};
+    uint32_t vol_blocks = 0, root_lba = 0, root_len = 0;
+    uint32_t jroot_lba = 0, jroot_len = 0, eroot_lba = 0, eroot_len = 0;
     for (int s = 16; s < 32; s++) {
-        fseek(fp, (long)s * 2048L, SEEK_SET);
+        if (iso_seek_lba(fp, (uint64_t)s) != 0) break;
         if (fread(sec, 1, 2048, fp) != 2048) break;
         if (memcmp(sec + 1, "CD001", 5) != 0) break;
         if (sec[0] == 1 && !valid_pvd) {
@@ -982,60 +1218,71 @@ static LubeValue fn_iso_inspect(LubeVM *vm, int argc, const LubeValue *argv) {
             has_joliet = 1;
             jroot_lba = r_u32le(sec + 156 + 2);
             jroot_len = r_u32le(sec + 156 + 10);
+        } else if (sec[0] == 2 && sec[6] == 2) {
+            has_evd = 1;
+            eroot_lba = r_u32le(sec + 156 + 2);
+            eroot_len = r_u32le(sec + 156 + 10);
         } else if (sec[0] == 255) break;
     }
 
     LubeValue root_entries = d_lube->new_list(vm);
     int has_unattend = 0, has_sources = 0, has_efi = 0;
-    uint32_t dlba = has_joliet ? jroot_lba : root_lba;
-    uint32_t dlen = has_joliet ? jroot_len : root_len;
-    if (valid_pvd && dlba > 0 && dlen > 0 && dlen <= 65536) {
-        uint8_t *db = (uint8_t *)malloc(dlen);
-        if (db) {
-            fseek(fp, (long)dlba * 2048L, SEEK_SET);
-            if (fread(db, 1, dlen, fp) == dlen) {
-                size_t p = 0;
-                while (p < dlen) {
-                    uint8_t rlen = db[p];
-                    if (rlen == 0) { p = ((p / 2048) + 1) * 2048; continue; }
-                    if (p + rlen > dlen) break;
-                    uint8_t ilen = db[p + 32];
-                    int is_dir = (db[p + 25] & 2) != 0;
-                    if (ilen > 0 && p + 33 + ilen <= dlen && !(ilen == 1 && (db[p + 33] == 0 || db[p + 33] == 1))) {
-                        char name[256];
-                        size_t ni = 0;
-                        if (has_joliet) {
-                            for (size_t b = 0; b + 1 < ilen && ni + 1 < sizeof(name); b += 2) {
-                                name[ni++] = (char)(db[p + 33 + b + 1] ? db[p + 33 + b + 1] : '?');
+    int has_udf = inspect_udf_root(fp, vm, vol_id, sizeof(vol_id), &vol_blocks,
+                                   root_entries, &has_unattend, &has_sources, &has_efi);
+
+    if (!has_udf && valid_pvd) {
+        uint32_t dlba = has_joliet ? jroot_lba : (has_evd ? eroot_lba : root_lba);
+        uint32_t dlen = has_joliet ? jroot_len : (has_evd ? eroot_len : root_len);
+        if (dlba > 0 && dlen > 0 && dlen <= 65536u) {
+            uint8_t *db = (uint8_t *)malloc(dlen);
+            if (db) {
+                if (iso_seek_lba(fp, (uint64_t)dlba) == 0 && fread(db, 1, dlen, fp) == dlen) {
+                    size_t p = 0;
+                    while (p < dlen) {
+                        uint8_t rlen = db[p];
+                        if (rlen == 0) { p = ((p / 2048u) + 1u) * 2048u; continue; }
+                        if (p + rlen > dlen) break;
+                        uint8_t ilen = db[p + 32];
+                        int is_dir = (db[p + 25] & 2) != 0;
+                        if (ilen > 0 && p + 33u + ilen <= dlen && !(ilen == 1 && (db[p + 33] == 0 || db[p + 33] == 1))) {
+                            char name[256];
+                            size_t ni = 0;
+                            if (has_joliet) {
+                                for (size_t b = 0; b + 1 < ilen && ni + 1 < sizeof(name); b += 2) {
+                                    name[ni++] = (char)(db[p + 33 + b + 1] ? db[p + 33 + b + 1] : '?');
+                                }
+                            } else {
+                                for (size_t b = 0; b < ilen && ni + 1 < sizeof(name); b++) name[ni++] = (char)db[p + 33 + b];
                             }
-                        } else {
-                            for (size_t b = 0; b < ilen && ni + 1 < sizeof(name); b++) name[ni++] = (char)db[p + 33 + b];
+                            name[ni] = '\0';
+                            char *semi = strchr(name, ';');
+                            if (semi) *semi = '\0';
+                            if (strcasecmp(name, "autounattend.xml") == 0) has_unattend = 1;
+                            if (strcasecmp(name, "sources") == 0) has_sources = 1;
+                            if (strcasecmp(name, "efi") == 0) has_efi = 1;
+                            LubeValue eo = d_lube->new_object(vm);
+                            d_lube->object_set(vm, eo, "name", d_lube->new_str(vm, name, strlen(name)));
+                            d_lube->object_set(vm, eo, "isDir", d_lube->boolean(is_dir));
+                            d_lube->object_set(vm, eo, "sizeBytes", d_lube->number_value((double)r_u32le(db + p + 10)));
+                            d_lube->list_push(root_entries, eo);
                         }
-                        name[ni] = '\0';
-                        char *semi = strchr(name, ';');
-                        if (semi) *semi = '\0';
-                        if (strcasecmp(name, "autounattend.xml") == 0) has_unattend = 1;
-                        if (strcasecmp(name, "sources") == 0) has_sources = 1;
-                        if (strcasecmp(name, "efi") == 0) has_efi = 1;
-                        LubeValue eo = d_lube->new_object(vm);
-                        d_lube->object_set(vm, eo, "name", d_lube->new_str(vm, name, strlen(name)));
-                        d_lube->object_set(vm, eo, "isDir", d_lube->boolean(is_dir));
-                        d_lube->object_set(vm, eo, "sizeBytes", d_lube->number_value((double)r_u32le(db + p + 10)));
-                        d_lube->list_push(root_entries, eo);
+                        p += rlen;
                     }
-                    p += rlen;
                 }
+                free(db);
             }
-            free(db);
         }
     }
     fclose(fp);
 
+    const char *fmt = has_udf ? "udf" : (has_evd ? "iso9660-1999" : "iso9660");
     LubeValue res = d_lube->new_object(vm);
-    d_lube->object_set(vm, res, "ok", d_lube->boolean(valid_pvd));
+    d_lube->object_set(vm, res, "ok", d_lube->boolean(valid_pvd || has_udf));
+    d_lube->object_set(vm, res, "format", d_lube->new_str(vm, fmt, strlen(fmt)));
     d_lube->object_set(vm, res, "volumeId", d_lube->new_str(vm, vol_id, strlen(vol_id)));
     d_lube->object_set(vm, res, "systemId", d_lube->new_str(vm, sys_id, strlen(sys_id)));
     d_lube->object_set(vm, res, "joliet", d_lube->boolean(has_joliet));
+    d_lube->object_set(vm, res, "udf", d_lube->boolean(has_udf));
     d_lube->object_set(vm, res, "blocks", d_lube->number_value((double)vol_blocks));
     d_lube->object_set(vm, res, "sizeBytes", d_lube->number_value((double)vol_blocks * 2048.0));
     d_lube->object_set(vm, res, "hasAutounattend", d_lube->boolean(has_unattend));

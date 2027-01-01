@@ -51,13 +51,18 @@ fn build_state_payload(&app): Object {
   mut reg = app.registry
   imut views = sync_container_runtime(&reg)
   app.registry = reg
+  mut hv = lcontainer_os.vm_caps()
+  if str(get(hv, "backend", "")) == "apple-virtualization" and qemu_is_available("arm64") {
+    hv["backend"] = "apple-vz + qemu-hvf"
+    hv["qemuAvailable"] = true
+  }
   return {
     type: "state_sync",
     version: LCONTAINER_VERSION,
     commit: LCONTAINER_COMMIT,
     homeDir: lcontainer_home_dir(),
     host: lcontainer_os.host_info(lcontainer_home_dir()),
-    hypervisor: lcontainer_os.vm_caps(),
+    hypervisor: hv,
     prefs: app.prefs,
     presets: preset_catalog(),
     containers: views,
@@ -111,6 +116,13 @@ fn dispatch_rpc(&app, method: str, params: Object): Object {
 
   if method == "container.create" {
     imut res = container_create(&reg, params)
+    app.registry = reg
+    ws_broadcast(&app, build_state_payload(&app))
+    return res
+  }
+
+  if method == "container.attachIso" {
+    imut res = container_attach_iso(&reg, str(get(params, "id", "")), str(get(params, "isoPath", "")))
     app.registry = reg
     ws_broadcast(&app, build_state_payload(&app))
     return res

@@ -232,6 +232,15 @@ fn run_cli_subcommand(args: List): Number {
     if get(res, "ok", false) { return 0 }
     return 1
   }
+  if cmd == "attach-iso" {
+    if len(rest) < 1 { print("Usage: lcontainer attach-iso <name|id> [iso-path]"); return 1 }
+    mut iso_arg = ""
+    if len(rest) >= 2 { iso_arg = str(rest[1]) }
+    imut res = container_attach_iso(&reg, str(rest[0]), iso_arg)
+    print(lcontainer_os.json_stringify(res, true))
+    if get(res, "ok", false) { return 0 }
+    return 1
+  }
   if cmd == "start" {
     if len(rest) == 0 { print("Usage: lcontainer start [--display] <name|id>"); return 1 }
     mut show_disp = false

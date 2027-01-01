@@ -14,6 +14,8 @@
  */
 #import <Cocoa/Cocoa.h>
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Virtualization/Virtualization.h>
 #include <AvailabilityMacros.h>
 #include <math.h>
@@ -61,23 +63,6 @@ static void ensure_vm_registry(void) {
         g_vms = [[NSMutableDictionary alloc] init];
         g_vms_lock = [[NSLock alloc] init];
     });
-}
-
-static int map_vz_state(VZVirtualMachineState st, int cached) {
-    switch (st) {
-    case VZVirtualMachineStateStopped: return 0;
-    case VZVirtualMachineStateStarting: return 1;
-    case VZVirtualMachineStateRunning: return 2;
-    case VZVirtualMachineStatePaused: return 3;
-    case VZVirtualMachineStateStopping: return 4;
-    case VZVirtualMachineStateError: return 5;
-    case VZVirtualMachineStateSaving:
-    case VZVirtualMachineStateRestoring:
-    case VZVirtualMachineStatePausing:
-    case VZVirtualMachineStateResuming:
-        return cached > 0 ? cached : 1;
-    }
-    return cached;
 }
 
 static const char *state_label(int st) {
@@ -150,10 +135,20 @@ static const char *state_label(int st) {
     else dispatch_sync(dispatch_get_main_queue(), work);
 }
 
+- (void)closeDisplayAsyncIfStopped {
+    LcVmSlot *slot = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (slot.cachedState == 0 || slot.cachedState == 5) {
+            [slot closeDisplayOnMain];
+        }
+    });
+}
+
 - (void)guestDidStopVirtualMachine:(VZVirtualMachine *)virtualMachine {
     (void)virtualMachine;
     self.cachedState = 0;
     [self cleanupIO];
+    [self closeDisplayAsyncIfStopped];
 }
 
 - (void)virtualMachine:(VZVirtualMachine *)virtualMachine didStopWithError:(NSError *)error {
@@ -161,6 +156,7 @@ static const char *state_label(int st) {
     self.cachedState = error ? 5 : 0;
     if (error) self.lastError = [error localizedDescription] ?: @"VM stopped with error";
     [self cleanupIO];
+    [self closeDisplayAsyncIfStopped];
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
@@ -281,8 +277,7 @@ int vz_darwin_start(const LcVzStartCfg *cfg, char *err_buf, size_t err_cap) {
             }
             NSString *cid = [NSString stringWithUTF8String:cfg->id];
             LcVmSlot *existing = lookup_slot(cfg->id);
-            if (existing && existing.vm && existing.vm.state != VZVirtualMachineStateStopped &&
-                existing.vm.state != VZVirtualMachineStateError) {
+            if (existing && existing.vm && existing.cachedState != 0 && existing.cachedState != 5) {
                 if (cfg->show_display && existing.hasDisplay) {
                     open_or_focus_display_on_main(existing, nil);
                 }
@@ -535,6 +530,12 @@ int vz_darwin_start(const LcVzStartCfg *cfg, char *err_buf, size_t err_cap) {
             dispatch_async(q, ^{
                 [vm startWithCompletionHandler:^(NSError *se) {
                     startErr = se;
+                    if (se) {
+                        slot.cachedState = 5;
+                        slot.lastError = [se localizedDescription] ?: @"Failed to start VM";
+                    } else {
+                        slot.cachedState = 2;
+                    }
                     dispatch_semaphore_signal(sem);
                 }];
             });
@@ -550,8 +551,7 @@ int vz_darwin_start(const LcVzStartCfg *cfg, char *err_buf, size_t err_cap) {
                 [slot cleanupIO];
                 return -1;
             }
-            slot.cachedState = 2;
-            if (cfg->show_display && has_gfx) {
+            if (cfg->show_display && has_gfx && (slot.cachedState == 2 || slot.cachedState == 3)) {
                 open_or_focus_display_on_main(slot, nil);
             }
             return 0;
@@ -562,95 +562,112 @@ int vz_darwin_start(const LcVzStartCfg *cfg, char *err_buf, size_t err_cap) {
     }
 }
 
+static int vz_pause_or_resume(const char *id, BOOL is_resume, char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    LcVmSlot *slot = lookup_slot(id);
+    if (!slot || !slot.vm) {
+        copy_err(err_buf, err_cap, is_resume ? @"VM cannot be resumed in its current state"
+                                             : @"VM cannot be paused in its current state");
+        return -1;
+    }
+    @autoreleasepool {
+        __block NSError *opErr = nil;
+        __block BOOL cannot = NO;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_queue_t q = slot.vmQueue ?: dispatch_get_main_queue();
+        dispatch_async(q, ^{
+            BOOL can = is_resume ? slot.vm.canResume : slot.vm.canPause;
+            if (!can) {
+                cannot = YES;
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+            void (^done)(NSError *) = ^(NSError *e) {
+                opErr = e;
+                if (!e) slot.cachedState = is_resume ? 2 : 3;
+                dispatch_semaphore_signal(sem);
+            };
+            if (is_resume) [slot.vm resumeWithCompletionHandler:done];
+            else [slot.vm pauseWithCompletionHandler:done];
+        });
+        if (!wait_sem_pumped(sem, 10.0)) {
+            copy_err(err_buf, err_cap, is_resume ? @"Timed out resuming VM" : @"Timed out pausing VM");
+            return -1;
+        }
+        if (cannot) {
+            copy_err(err_buf, err_cap, is_resume ? @"VM cannot be resumed in its current state"
+                                                 : @"VM cannot be paused in its current state");
+            return -1;
+        }
+        if (opErr) {
+            copy_err(err_buf, err_cap, [opErr localizedDescription]);
+            return -1;
+        }
+        return 0;
+    }
+}
+
 int vz_darwin_stop(const char *id, int force, char *err_buf, size_t err_cap) {
     if (err_buf && err_cap) err_buf[0] = '\0';
     LcVmSlot *slot = lookup_slot(id);
     if (!slot || !slot.vm) return 0;
     @autoreleasepool {
         __block NSError *opErr = nil;
+        __block BOOL didRequestAcpi = NO;
+        __block BOOL didHardStop = NO;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        if (!force && slot.vm.canRequestStop) {
-            dispatch_async(slot.vmQueue, ^{
+        dispatch_queue_t q = slot.vmQueue ?: dispatch_get_main_queue();
+        dispatch_async(q, ^{
+            if (!force && slot.vm.canRequestStop) {
                 NSError *re = nil;
                 [slot.vm requestStopWithError:&re];
                 opErr = re;
+                didRequestAcpi = (re == nil);
                 dispatch_semaphore_signal(sem);
-            });
-            wait_sem_pumped(sem, 5.0);
-        } else if (slot.vm.canStop) {
-            dispatch_async(slot.vmQueue, ^{
+            } else if (slot.vm.canStop) {
+                didHardStop = YES;
                 [slot.vm stopWithCompletionHandler:^(NSError *se) {
                     opErr = se;
+                    if (!se) {
+                        slot.cachedState = 0;
+                        [slot cleanupIO];
+                    }
                     dispatch_semaphore_signal(sem);
                 }];
-            });
-            wait_sem_pumped(sem, 10.0);
-        } else {
-            [slot cleanupIO];
-            [slot closeDisplayOnMain];
-            slot.cachedState = 0;
-            return 0;
+            } else {
+                slot.cachedState = 0;
+                [slot cleanupIO];
+                dispatch_semaphore_signal(sem);
+            }
+        });
+        if (!wait_sem_pumped(sem, 10.0)) {
+            copy_err(err_buf, err_cap, @"Timed out stopping VM");
+            return -1;
         }
         if (opErr) {
             copy_err(err_buf, err_cap, [opErr localizedDescription]);
             return -1;
         }
-        [slot closeDisplayOnMain];
+        if (didHardStop || (!didRequestAcpi && slot.cachedState == 0)) {
+            [slot closeDisplayOnMain];
+        }
         return 0;
     }
 }
 
 int vz_darwin_pause(const char *id, char *err_buf, size_t err_cap) {
-    if (err_buf && err_cap) err_buf[0] = '\0';
-    LcVmSlot *slot = lookup_slot(id);
-    if (!slot || !slot.vm || !slot.vm.canPause) {
-        copy_err(err_buf, err_cap, @"VM cannot be paused in its current state");
-        return -1;
-    }
-    @autoreleasepool {
-        __block NSError *opErr = nil;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        dispatch_async(slot.vmQueue, ^{
-            [slot.vm pauseWithCompletionHandler:^(NSError *e) {
-                opErr = e;
-                dispatch_semaphore_signal(sem);
-            }];
-        });
-        wait_sem_pumped(sem, 10.0);
-        if (opErr) { copy_err(err_buf, err_cap, [opErr localizedDescription]); return -1; }
-        slot.cachedState = 3;
-        return 0;
-    }
+    return vz_pause_or_resume(id, NO, err_buf, err_cap);
 }
 
 int vz_darwin_resume(const char *id, char *err_buf, size_t err_cap) {
-    if (err_buf && err_cap) err_buf[0] = '\0';
-    LcVmSlot *slot = lookup_slot(id);
-    if (!slot || !slot.vm || !slot.vm.canResume) {
-        copy_err(err_buf, err_cap, @"VM cannot be resumed in its current state");
-        return -1;
-    }
-    @autoreleasepool {
-        __block NSError *opErr = nil;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        dispatch_async(slot.vmQueue, ^{
-            [slot.vm resumeWithCompletionHandler:^(NSError *e) {
-                opErr = e;
-                dispatch_semaphore_signal(sem);
-            }];
-        });
-        wait_sem_pumped(sem, 10.0);
-        if (opErr) { copy_err(err_buf, err_cap, [opErr localizedDescription]); return -1; }
-        slot.cachedState = 2;
-        return 0;
-    }
+    return vz_pause_or_resume(id, YES, err_buf, err_cap);
 }
 
 static void fill_status(LcVmSlot *slot, LcVzStatus *out) {
     memset(out, 0, sizeof(*out));
     if (!slot || !slot.vm) return;
     out->found = 1;
-    out->state = map_vz_state(slot.vm.state, slot.cachedState);
+    out->state = slot.cachedState;
     out->has_display = slot.hasDisplay ? 1 : 0;
     out->display_visible = slot.displayVisible ? 1 : 0;
     out->cpus = slot.cpus;
@@ -772,6 +789,65 @@ int vz_darwin_send_keys(const char *id, const char *combo, char *err_buf, size_t
     return 0;
 }
 
+static CALayer *lc_find_iosurface_layer(CALayer *layer) {
+    if (!layer) return nil;
+    if (layer.contents && CFGetTypeID((__bridge CFTypeRef)layer.contents) == IOSurfaceGetTypeID()) {
+        return layer;
+    }
+    for (CALayer *child in layer.sublayers) {
+        CALayer *found = lc_find_iosurface_layer(child);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static NSData *lc_encode_iosurface_png(CALayer *sl) {
+    if (!sl || !sl.contents) return nil;
+    IOSurfaceRef surf = (__bridge IOSurfaceRef)sl.contents;
+    if (CFGetTypeID((CFTypeRef)surf) != IOSurfaceGetTypeID()) return nil;
+    if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return nil;
+    size_t sw = IOSurfaceGetWidth(surf);
+    size_t sh = IOSurfaceGetHeight(surf);
+    size_t bpr = IOSurfaceGetBytesPerRow(surf);
+    const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+    if (!base || sw == 0 || sh == 0 || bpr < sw * 4) {
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        return nil;
+    }
+    CGRect cr = sl.contentsRect;
+    size_t x0 = (size_t)llround(fmax(0.0, cr.origin.x) * (double)sw);
+    size_t y0 = (size_t)llround(fmax(0.0, cr.origin.y) * (double)sh);
+    size_t cw = (size_t)llround(cr.size.width * (double)sw);
+    size_t ch = (size_t)llround(cr.size.height * (double)sh);
+    if (x0 >= sw) x0 = 0;
+    if (y0 >= sh) y0 = 0;
+    if (cw == 0 || x0 + cw > sw) cw = sw - x0;
+    if (ch == 0 || y0 + ch > sh) ch = sh - y0;
+    size_t rowBytes = cw * 4;
+    NSMutableData *pxData = [NSMutableData dataWithLength:rowBytes * ch];
+    uint8_t *dst = (uint8_t *)pxData.mutableBytes;
+    for (size_t y = 0; y < ch; y++) {
+        memcpy(dst + y * rowBytes, base + (y0 + y) * bpr + x0 * 4, rowBytes);
+    }
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGDataProviderRef dp = CGDataProviderCreateWithCFData((__bridge CFDataRef)pxData);
+    CGImageRef cgImg = (cs && dp) ? CGImageCreate(
+        cw, ch, 8, 32, rowBytes, cs,
+        kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+        dp, NULL, false, kCGRenderingIntentDefault) : NULL;
+    NSData *png = nil;
+    if (cgImg) {
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
+        if (rep) png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        CGImageRelease(cgImg);
+    }
+    if (dp) CGDataProviderRelease(dp);
+    if (cs) CGColorSpaceRelease(cs);
+    return png;
+}
+
 int vz_darwin_screenshot(const char *id, const char *out_png, char *err_buf, size_t err_cap) {
     if (err_buf && err_cap) err_buf[0] = '\0';
     LcVmSlot *slot = lookup_slot(id);
@@ -787,12 +863,27 @@ int vz_darwin_screenshot(const char *id, const char *out_png, char *err_buf, siz
             if (!v || v.bounds.size.width < 10 || v.bounds.size.height < 10) {
                 open_or_focus_display_on_main(slot, nil);
                 v = slot.vmView;
+                if (slot.displayWin) [slot.displayWin displayIfNeeded];
+                [CATransaction flush];
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.15]];
             }
             if (!v) return;
-            NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
-            if (!rep) return;
-            [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
-            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            CALayer *sl = lc_find_iosurface_layer(v.layer);
+            if (!sl) {
+                for (NSView *sv in v.subviews) {
+                    sl = lc_find_iosurface_layer(sv.layer);
+                    if (sl) break;
+                }
+            }
+            NSData *png = sl ? lc_encode_iosurface_png(sl) : nil;
+            if (!png) {
+                NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
+                if (rep) {
+                    [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+                    png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                }
+            }
             if (png) ok = [png writeToFile:path atomically:YES];
         };
         if ([NSThread isMainThread]) snap();

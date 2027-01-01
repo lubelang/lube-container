@@ -173,7 +173,7 @@ fn run_gui_app(opts: Object): Number {
     if len(evs) > 0 { handle_native_events(&app, evs) }
 
     imut t = now()
-    if t - app.last_vm_sync >= 1.25 {
+    if t - app.last_vm_sync >= 0.35 {
       app.last_vm_sync = t
       if len(app.clients) > 0 {
         ws_broadcast(&app, build_state_payload(&app))

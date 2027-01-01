@@ -21,6 +21,9 @@
   let rpcSeq = 0;
   const pendingRpc = new Map();
   let cssReloadSeq = 0;
+  let lastDetailSig = "";
+  const prevVmState = new Map();
+  const isoDraftById = new Map();
 
   function toast(msg, kind = "ok") {
     const el = document.createElement("div");
@@ -222,7 +225,7 @@
           <div style="display:flex;align-items:center;gap:10px;">
             <h2 style="margin:0;font-size:20px;">${esc(c.name)}</h2>
             <span class="pill ${stateBadgeClass(c.state)}">${esc(c.state || "stopped")}</span>
-            <span class="pill pill-accent">${esc(c.arch)} · ${esc(c.diskFormat)}</span>
+            <span class="pill pill-accent">${esc(c.arch)} · ${esc(c.diskFormat)}${c.backend ? ` · ${esc(c.backend)}` : ""}</span>
           </div>
           <div class="sub" style="margin-top:6px;">ID <code>${esc(c.id)}</code> · Preset <b>${esc(c.preset)}</b> · MAC <code>${esc(c.macAddr)}</code></div>
         </div>
@@ -255,7 +258,25 @@
         <div class="form-grid">
           <div class="kv-row"><span>OS Disk</span><strong>${esc(c.diskPath)}</strong></div>
           <div class="kv-row"><span>Provision ISO</span><strong>${esc(c.provisionIsoPath)}</strong></div>
-          <div class="kv-row"><span>Installer ISO</span><strong>${esc(c.isoPath || "(none attached)")}</strong></div>
+          <div class="kv-row" style="grid-column:span 2">
+            <span>Installer ISO</span>
+            <div class="input-row" style="margin-top:4px;flex-wrap:wrap;gap:6px;">
+              <strong style="margin-right:auto">${esc(c.isoPath || "(none attached)")}</strong>
+              <select id="act-iso-select" style="max-width:260px" ${isRun || isPaused ? "disabled" : ""}>
+                <option value="">Attach from Library...</option>
+                ${(state.images || [])
+                  .filter((i) => i.kind === "iso")
+                  .map((i) => {
+                    const draft = isoDraftById.has(c.id) ? isoDraftById.get(c.id) : (c.isoPath || "");
+                    const sel = draft === i.path ? "selected" : "";
+                    return `<option value="${esc(i.path)}" ${sel}>${esc(i.name)} (${fmtBytes(i.sizeBytes)})</option>`;
+                  })
+                  .join("")}
+              </select>
+              <button id="act-attach-iso" class="btn btn-secondary btn-xs" ${isRun || isPaused ? "disabled" : ""}>Attach ISO</button>
+              ${c.isoPath ? `<button id="act-detach-iso" class="btn btn-ghost btn-xs" ${isRun || isPaused ? "disabled" : ""}>Detach</button>` : ""}
+            </div>
+          </div>
           <div class="kv-row"><span>VirtioFS Z:\\ Share</span><strong>${esc(c.shareHostPath)}</strong></div>
         </div>
       </div>
@@ -333,7 +354,7 @@
     });
     bind("#act-disp", async () => {
       const r = await rpc("container.openDisplay", { id: c.id });
-      toast(r.ok ? "Opened VZVirtualMachineView" : r.error || "Failed", r.ok ? "ok" : "err");
+      toast(r.ok ? (c.backend === "qemu-hvf" ? "Focused QEMU HVF display" : "Opened VZVirtualMachineView") : r.error || "Failed", r.ok ? "ok" : "err");
     });
     bind("#act-pause", async () => { await rpc("container.pause", { id: c.id }); });
     bind("#act-resume", async () => { await rpc("container.resume", { id: c.id }); });
@@ -361,6 +382,24 @@
         const r = await rpc("port.add", { id: c.id, hostPort: hp, guestPort: gp });
         toast(r.ok ? `Forwarded :${hp} -> :${gp}` : r.error, r.ok ? "ok" : "err");
       }
+    });
+    const actIsoSel = $("#act-iso-select");
+    if (actIsoSel) {
+      actIsoSel.addEventListener("change", (e) => {
+        isoDraftById.set(c.id, e.target.value);
+      });
+    }
+    bind("#act-attach-iso", async () => {
+      const isoPath = (actIsoSel && actIsoSel.value) || "";
+      if (!isoPath) { toast("Select an ISO from the Library dropdown first", "err"); return; }
+      const r = await rpc("container.attachIso", { id: c.id, isoPath });
+      if (r.ok) isoDraftById.delete(c.id);
+      toast(r.ok ? `Attached ${isoPath.split("/").pop()}` : r.error || "Attach failed", r.ok ? "ok" : "err");
+    });
+    bind("#act-detach-iso", async () => {
+      const r = await rpc("container.attachIso", { id: c.id, isoPath: "" });
+      isoDraftById.delete(c.id);
+      toast(r.ok ? "Detached installer ISO" : r.error || "Detach failed", r.ok ? "ok" : "err");
     });
     bind("#act-preview-unattend", async () => {
       const box = $("#unattend-preview");
@@ -427,12 +466,53 @@
       return;
     }
     if (msg.type === "state_sync") {
+      const activeEl = document.activeElement;
+      const activeId = activeEl ? activeEl.id : "";
+      const pfHost = $("#pf-host") ? $("#pf-host").value : "";
+      const pfGuest = $("#pf-guest") ? $("#pf-guest").value : "";
+      const unattendOpen = $("#unattend-preview") ? $("#unattend-preview").style.display === "block" : false;
+      const unattendTxt = unattendOpen && $("#unattend-preview") ? $("#unattend-preview").textContent : "";
+
+      for (const c of msg.containers || []) {
+        const prev = prevVmState.get(c.id);
+        if (prev && (prev === "running" || prev === "starting") && (c.state === "error" || (c.state === "stopped" && c.lastError))) {
+          toast(`${c.name}: ${c.lastError || "VM stopped"}`, "err");
+        }
+        prevVmState.set(c.id, c.state);
+      }
+
       state = msg;
       applyTheme((state.prefs || {}).theme || "obsidian");
       renderHostBar();
       renderPresets();
       renderContainerList();
-      renderContainerDetail();
+      const sel = getSelectedContainer();
+      const detailSig = sel ? JSON.stringify({
+        id: sel.id,
+        state: sel.state,
+        backend: sel.backend,
+        isoPath: sel.isoPath,
+        ip: sel.ip,
+        disp: sel.displayVisible,
+        phys: sel.diskPhysicalBytes,
+        ser: sel.serialBytes,
+        up: sel.state === "running" ? Math.floor(sel.uptimeSec || 0) : 0,
+        ports: (sel.ports || []).length,
+        af: (sel.activeForwards || []).length,
+        snaps: (state.snapshots || []).filter((s) => s.containerId === sel.id).length,
+        imgs: (state.images || []).length
+      }) : "none";
+      const editingDetail = activeId === "act-iso-select" || activeId === "pf-host" || activeId === "pf-guest";
+      if (detailSig !== lastDetailSig && !editingDetail) {
+        lastDetailSig = detailSig;
+        renderContainerDetail();
+        if (pfHost && $("#pf-host")) $("#pf-host").value = pfHost;
+        if (pfGuest && $("#pf-guest")) $("#pf-guest").value = pfGuest;
+        if (unattendOpen && $("#unattend-preview")) {
+          $("#unattend-preview").textContent = unattendTxt;
+          $("#unattend-preview").style.display = "block";
+        }
+      }
       renderImages();
       reportTitlebarRects();
       return;
